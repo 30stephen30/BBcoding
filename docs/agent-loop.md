@@ -1,7 +1,7 @@
-# 从日志理解 MokioClaw 的 Agent 循环
+# 从日志理解 MokioClaw 的工作流
 
-MokioClaw 的基本组成是：语言模型、工具、消息列表和一个 Python 循环。
-模型选择操作，工具执行操作，结果进入消息列表，模型再根据结果决定下一步。
+MokioClaw 先规划任务，再执行工具，随后独立验证。验证失败会修订计划并重试；
+验证通过或达到尝试次数上限后，最终节点格式化已有结果。
 
 先运行无需 API Key 的演示：
 
@@ -9,113 +9,88 @@ MokioClaw 的基本组成是：语言模型、工具、消息列表和一个 Pyt
 .\.venv\Scripts\python examples\trace_demo.py
 ```
 
-演示的模型响应是预先写好的，文件工具真实执行；临时目录会在演示结束后清理。
-它用于观察消息流，不代表真实模型的推理结果。真实任务使用：
+演示使用模拟模型和真实文件工具，在临时工作区内规划、写入、读取和验证，
+结束后清理临时目录。真实任务使用：
 
 ```powershell
-mokioclaw "创建 hello.txt，写入你好，然后读取确认内容" --trace-limit 0
+mokioclaw "创建 hello.txt，写入你好，然后读取确认内容" --max-attempts 3
 ```
 
-## 一轮循环发生了什么
+## 图如何执行
 
 ```mermaid
 flowchart TD
-    A[用户任务 HumanMessage] --> B[初始化 messages：system + human]
-    B --> C[Decision：model.invoke messages]
-    C --> D[保存 AIMessage]
-    D --> E{有 tool_calls 吗？}
-    E -- 无 --> F[Final：返回最终答复]
-    E -- 有 --> G[Action：Python 根据 name 和 args 执行工具]
-    G --> H[Observation：获得 ToolMessage]
-    H --> I[Context：将 ToolMessage 加入 messages]
-    I --> J{这一轮还有工具吗？}
-    J -- 有 --> G
-    J -- 无 --> K{达到 max_steps 吗？}
-    K -- 否 --> C
-    K -- 是 --> L[Stop：报告达到上限]
+    S[用户任务与 RuntimeState] --> P[📋 Planner：发布计划并委托专家]
+    P -. 研究委托 .-> A[🔎 searchAgent]
+    P -. 实现委托 .-> C[🔧 codeAgent]
+    A -. 研究笔记与来源 .-> P
+    C -. 实现摘要与待办进度 .-> P
+    P --> M[Context Monitor：估算消息与分层记忆的 token]
+    V[Verifier：运行验证命令与只读检查] --> M
+    M -- 已通过验证 --> F[📝 Final：格式化 PASSED / FAILED]
+    M -- 需要压缩 --> Z[Context Compressor：压缩并保存历史摘要]
+    M -- 无需压缩 --> R{context_next_node}
+    Z --> R
+    R -- verifier --> V
+    R -- planner --> P
+    R -- final --> F
 ```
 
-模型输出一个工具请求，不会直接运行本机 Python 函数。
-`bind_tools(tools)` 将工具名称、说明与输入参数 schema 提供给模型。
-`run_task()` 从模型的 `tool_calls` 读取请求，再用 `tool.invoke(call)` 执行。
-这个过程对应 [LangChain 官方工具调用循环](https://docs.langchain.com/oss/python/langchain/models)。
+`build_workflow()` 构建图。`core/agent.py` 用
+`stream_mode=["updates", "custom"]` 接收节点更新与内部事件，
+转换为 `{type, node, attempt, step, data}` 后逐条交给 CLI。
+CLI 的 `run_task()` 负责将事件写入日志文件并返回最终答复。
+统一事件的详细格式见 [图节点与事件接口](graph-nodes.md)。
+Verifier 设置下一节点，验证通过或达到 `max_attempts` 时进入 Final；
+其余失败返回 Planner。每次验证尝试的步数预算包含监控与可选压缩节点。
 
-## 日志的含义
+## 一轮模型调用
 
-| 标签 | 发生的事情 | 应观察的字段 |
+Planner、专家和验证器内部交替进行决策、工具调用和结果观察：
+
+1. `model_start`：发送当前消息上下文。
+2. `model_response`：保留模型原始 `AIMessage`，包括工具调用请求。
+3. `tool_start`：按照请求中的名称和参数选择工具。
+4. `tool_result`：将关联同一 `tool_call_id` 的 `ToolMessage` 加入消息列表。
+5. 下一轮模型调用使用新增的工具结果，或以 `final` 事件给出节点摘要。
+
+一个模型响应可以请求多个工具，这些工具按请求顺序执行。
+路径越界、参数错误和未知工具作为错误观察回传模型，使它可以修正操作。
+工具定义由 `bind_tools()` 提供，Python 图节点执行实际工具调用。
+
+默认 `--max-steps=10` 限制 Planner、codeAgent 和验证器单次运行中的模型轮数。
+searchAgent 默认最多 4 轮。Planner 每次须先调用 `TodoWriteTool`，再通过
+`CallSearchAgentTool` 或 `CallCodeAgentTool` 委托；需要当前事实时先研究再实现。
+`--max-attempts=3` 限制任务的验证次数。这两个计数相互独立。
+执行器达到轮数上限时保留工具记录并交给验证器；验证器达到上限时判定失败。
+
+## 日志中应观察什么
+
+| 标记 | 含义 | 主要字段 |
 | --- | --- | --- |
-| Start | 初始化任务并绑定工具 | workspace、model、tools、max_steps |
-| Decision（发送） | 将累积的消息交给模型 | message_count、messages 的类型与顺序 |
-| Decision（返回） | 模型输出说明和工具选择 | assistant_text、requested_tools、token_usage |
-| Action | 执行一个工具请求 | tool、tool_call_id、arguments |
-| Observation | 获得工具输出或错误 | tool_status、result、elapsed_seconds |
-| Context | 将结果写入消息列表 | appended=ToolMessage、tool_call_id、message_count |
-| Continue | 同一任务进入下一轮模型调用 | 新轮号 |
-| Final | 模型没有请求工具，返回最终答复 | model_calls、tool_calls_processed |
-| Error / Stop | 模型错误、无效参数或达到轮数上限 | 错误信息或累计次数 |
+| Start | 初始化工作流 | task、workspace、max_attempts、max_loops |
+| 📋 Planner | 生成或修订计划 | plan_summary、todos、acceptance_criteria、verification_commands |
+| Decision | 发送上下文或收到模型响应 | message_count、messages、assistant_text、requested_tools |
+| Action | 请求执行工具 | tool、tool_call_id、arguments |
+| Observation / Context | 接收结果并加入下一轮上下文 | tool_status、result、tool_call_id |
+| Handoff | Planner 委托专家 | from、to、instruction |
+| 🔎 Search Agent | 研究结果 | research_notes、sources |
+| 🔧 Code Agent | 实现结果 | code_agent_summary、todos、消息类型 |
+| ✅ / ❌ Verifier | 独立验证通过或失败 | passed、attempts、verification_results、verification_checks、last_error |
+| 📝 Final | 格式化最终结果 | final_answer、passed、attempts、tool_calls_processed |
+| Stop / Error | 节点轮数达到上限或图执行异常 | 轮次或错误原因 |
 
-`tool_calls_processed` 是已处理的工具请求次数，包含报错和未知工具。
-一个模型调用可能返回多个工具请求，MokioClaw 按顺序执行，所以模型轮数与工具次数不一定相同。
-默认 `max_steps=20` 限制的是模型调用轮数。
+每条节点事件都带有尝试次数；节点内部事件还带有模型轮次。
+模型摘要中的 `final` 事件表示单个节点结束，`📝 Final` 表示工作流最终结果。
+失败输出包含验证证据和规划器应继续修复的内容。
 
-ReAct 将推理与行动交替组织，用环境结果帮助模型调整后续行动，见
-[ReAct 原论文](https://arxiv.org/abs/2210.03629)。这里使用结构化工具调用实现 ReAct 式循环。
-日志里的 Decision 表示可观测的模型输出和工具选择；行动说明可能为空。
-日志不打印模型内部推理字段 `reasoning_content`，也不会虚构 Thought。
-启用 DeepSeek 思考模式时，适配器仍会保留 API 所需的字段用于后续请求。
+日志不显示 provider 的内部推理字段 `reasoning_content`。
+DeepSeek 思考模式所需的原始字段仍保留在图内消息中，并完整回传 API。
+`messages` 使用 `add_messages` 合并，Planner 仅返回本次新增监督与专家消息，避免重复上下文。
 
-## 跟踪一次写入与读取
+## 为什么工具成功，命令却失败
 
-下面是离线演示的日志节选，省略上下文列表和耗时：
-
-```text
-[轮 1/20] Decision：模型已返回
-assistant_text: 我将创建 hello.txt。
-requested_tools: [FileWriteTool]
-
-[轮 1] Action 1/1：执行工具
-tool: FileWriteTool
-tool_call_id: demo-write-1
-arguments: {"file_path": "hello.txt", "content": "你好，Agent！"}
-
-[轮 1] Observation：工具返回结果
-tool_status: success
-result: Wrote 17 bytes to hello.txt
-
-[轮 1] Context：结果已加入下一轮上下文
-appended: ToolMessage
-tool_call_id: demo-write-1
-message_count: 4
-
-[轮 2/20] Decision：向模型发送当前上下文，等待响应
-messages: [SystemMessage, HumanMessage, AIMessage, ToolMessage]
-
-[轮 2] Action 1/1：执行工具
-tool: FileReadTool
-tool_call_id: demo-read-2
-arguments: {"file_path": "hello.txt"}
-
-[轮 2] Observation：工具返回结果
-tool_status: success
-result: 你好，Agent！
-
-[轮 3/20] Decision：模型已返回
-requested_tools: []
-
-[Final] 模型未请求工具，任务循环结束
-model_calls: 3
-tool_calls_processed: 2
-已创建并读取 hello.txt，内容是：你好，Agent！
-```
-
-其中的 `tool_call_id` 将工具结果对应回模型的原始请求。
-第二轮模型看到的消息包括第一轮请求和结果；第三轮又会看到第二轮读取结果。
-这些消息只在当前命令运行期间保存在内存中，下次命令会重新开始。
-日志中的 `role=human` 是 LangChain 的命名，服务商 HTTP 请求中会转换为 `role=user`。
-
-## 为什么 tool_status=success，命令却失败
-
-BashTool 返回一个对象，例如：
+BashTool 正常返回结果时，`tool_status` 可以是 `success`，但命令自身可能失败：
 
 ```json
 {
@@ -127,37 +102,33 @@ BashTool 返回一个对象，例如：
 }
 ```
 
-`tool_status=success` 表示工具函数正常返回了结果。
-命令自身是否成功要看 `exit_code` 和 `timed_out`，日志会额外显示
-`command_status=success / failed / timed_out`。模型收到的也是完整结果，能够据此继续修复。
-路径越界、参数验证失败和未知工具会产生 `tool_status=error`，结果同样回传模型。
+日志将 BashTool 的结果展开，并额外显示
+`command_status=success / failed / timed_out`。
+验证器也会实际运行计划中的验证命令；任意命令失败或超时都会使整体验证失败，
+即使模型返回 `passed: true`。
+验证器的模型只能调用 `FileReadTool` 和 `GrepTool`，用于独立检查文件。
 
 ## 控制显示与保存
 
 ```powershell
-# 默认显示学习日志
-mokioclaw "读取 hello.py"
-
-# 每个事件最多显示 4000 字符；设置 0 显示全文
-mokioclaw "读取 hello.py" --trace-limit 0
-
-# 关闭日志，只输出最终答复
-mokioclaw "读取 hello.py" --no-trace
-
-# 学习日志写入 stderr，最终答复写入 stdout；可以分别保存
-mokioclaw "读取 hello.py" 2> .\workspace\agent-trace.log
+mokioclaw "读取 hello.py" --log-file ./logs/task.log  # 指定文件，追加记录
+mokioclaw "读取 hello.py" --no-trace                 # 不记录日志
+mokioclaw "创建带测试的模块" --max-attempts 5 --max-steps 10
+mokioclaw "读取 hello.py" --trace-limit 4000          # 限制每条日志事件的长度
 ```
 
-显示截断只影响终端日志，模型仍收到完整工具结果。
-显示副本会遮盖环境中配置的 OpenAI/DeepSeek Key，以及对象中 api_key、password 等字段。
-文件内容、命令内容和普通输出仍会出现在日志中。
+过程日志默认写入启动目录下 `logs/mokioclaw-时间戳-随机标识.log`，
+每次运行使用独立的 UTF-8 文件。每条记录附带时间，并及时刷新到磁盘，
+异常退出也会保留已记录的过程。终端只显示最终答复和日志路径。
+日志默认不截断；`--trace-limit` 和脱敏仅作用于日志副本，
+模型仍收到完整工具结果。显示副本遮盖环境中配置的 OpenAI/DeepSeek Key，
+以及对象中的 api_key、password 等字段。文件内容、命令和普通输出仍会出现在日志中。
 
 ## 对照源码阅读
 
-1. `src/mokioclaw/tools/registry.py`：看输入参数如何从函数签名变成工具 schema。
-2. `src/mokioclaw/cli/app.py` 的 `run_task()`：看 messages 如何逐轮增长。
-3. 同一函数中的 `tool.invoke(call)`：看模型选择如何变成实际执行。
-4. 同一函数中的 `messages.append(result)`：看 Observation 如何进入下一轮。
-5. `src/mokioclaw/cli/tracing.py`：看显示格式、脱敏和截断为何不会修改原始消息。
-
-读代码时抓住三件事：模型负责选择，Python 负责执行，messages 负责携带结果。
+1. `graph/workflow.py`：节点连接和验证后的条件路由。
+2. `graph/nodes.py`：规划、工具执行、消息回传、验证和最终格式化。
+3. `core/agent.py`：图事件适配、尝试次数和异常处理。
+4. `cli/app.py`：CLI 参数、日志文件管理与事件消费。
+5. `cli/tracing.py`：节点标记、脱敏、记录时间和日志截断。
+6. `tools/registry.py`：执行器与只读验证器的工具集合。

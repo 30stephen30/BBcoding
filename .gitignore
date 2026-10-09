@@ -12,3 +12,4 @@ pytest-cache-files-*/
 dist/
 build/
 workspace/
+logs/

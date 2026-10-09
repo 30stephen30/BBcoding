@@ -16,6 +16,16 @@ def build_tools(state: RuntimeState) -> list[StructuredTool]:
         GrepTool(state),
         BashTool(state),
     ]
+
+    return _bind_tools(implementations)
+
+
+def build_read_only_tools(state: RuntimeState) -> list[StructuredTool]:
+    """Expose workspace inspection without file mutations or arbitrary shell access."""
+    return _bind_tools([FileReadTool(state), GrepTool(state)])
+
+
+def _bind_tools(implementations: list) -> list[StructuredTool]:
     return [
         StructuredTool.from_function(
             func=implementation.run,

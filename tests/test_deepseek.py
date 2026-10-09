@@ -67,7 +67,8 @@ def test_invalid_provider_and_thinking_mode(monkeypatch):
 @pytest.mark.parametrize("thinking", ["enabled", "disabled"])
 def test_real_adapter_http_tool_cycle_without_network(state, monkeypatch, thinking):
     """Exercise actual SDK request/response conversion with an in-memory HTTP transport."""
-    from mokioclaw.cli import app as cli
+    from mokioclaw.agents import code_agent
+    from mokioclaw.graph import nodes
 
     monkeypatch.setattr(config, "find_dotenv", lambda **kwargs: "")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-deepseek-key")
@@ -83,15 +84,60 @@ def test_real_adapter_http_tool_cycle_without_network(state, monkeypatch, thinki
         assert request.headers["authorization"] == "Bearer test-deepseek-key"
         payload = json.loads(request.content)
         assert payload["thinking"] == {"type": thinking}
-        assert {tool["function"]["name"] for tool in payload["tools"]} == {
-            "FileReadTool",
-            "FileWriteTool",
-            "FileEditTool",
-            "GrepTool",
-            "BashTool",
-        }
+        tool_names = {tool["function"]["name"] for tool in payload["tools"]}
         requests.append(payload)
         if len(requests) == 1:
+            assert tool_names == {"TodoWriteTool", "CallSearchAgentTool", "CallCodeAgentTool"}
+            message = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "plan-1",
+                        "type": "function",
+                        "function": {
+                            "name": "TodoWriteTool",
+                            "arguments": json.dumps(
+                                {
+                                    "plan_summary": "Create greeting",
+                                    "todos": [
+                                        {
+                                            "id": "write",
+                                            "content": "Write hello.txt",
+                                            "status": "pending",
+                                            "note": "",
+                                        }
+                                    ],
+                                    "acceptance_criteria": ["File contains the greeting"],
+                                    "verification_commands": [],
+                                }
+                            ),
+                        },
+                    },
+                    {
+                        "id": "code-1",
+                        "type": "function",
+                        "function": {
+                            "name": "CallCodeAgentTool",
+                            "arguments": json.dumps({"instruction": "Create hello.txt"}),
+                        },
+                    },
+                ],
+            }
+            if thinking == "enabled":
+                message["reasoning_content"] = "supervisor reasoning"
+            finish_reason = "tool_calls"
+        elif len(requests) == 2:
+            assert tool_names == {
+                "FileReadTool",
+                "FileWriteTool",
+                "FileEditTool",
+                "GrepTool",
+                "BashTool",
+                "TodoUpdateTool",
+                "NotepadAppendTool",
+                "NotepadReadTool",
+            }
             message = {
                 "role": "assistant",
                 "content": "",
@@ -109,7 +155,8 @@ def test_real_adapter_http_tool_cycle_without_network(state, monkeypatch, thinki
             if thinking == "enabled":
                 message["reasoning_content"] = "test-reasoning-context"
             finish_reason = "tool_calls"
-        else:
+        elif len(requests) == 3:
+            assert "TodoUpdateTool" in tool_names
             assistant = next(m for m in payload["messages"] if m["role"] == "assistant")
             if thinking == "enabled":
                 assert assistant["reasoning_content"] == "test-reasoning-context"
@@ -118,6 +165,32 @@ def test_real_adapter_http_tool_cycle_without_network(state, monkeypatch, thinki
             assert result["tool_call_id"] == "write-1"
             assert "Wrote" in result["content"]
             message = {"role": "assistant", "content": "文件已创建"}
+            finish_reason = "stop"
+        elif len(requests) == 4:
+            assert len(requests) == 4
+            assert tool_names == {"TodoWriteTool", "CallSearchAgentTool", "CallCodeAgentTool"}
+            result = payload["messages"][-1]
+            assert result["role"] == "tool"
+            assert result["tool_call_id"] == "code-1"
+            assert json.loads(result["content"])["summary"] == "文件已创建"
+            if thinking == "enabled":
+                assert payload["messages"][2]["reasoning_content"] == "supervisor reasoning"
+            message = {"role": "assistant", "content": "Implementation delegated and reviewed"}
+            finish_reason = "stop"
+        else:
+            assert len(requests) == 5
+            assert tool_names == {"FileReadTool", "GrepTool"}
+            message = {
+                "role": "assistant",
+                "content": json.dumps(
+                    {
+                        "passed": True,
+                        "reason": "Greeting verified",
+                        "checks": [{"name": "Greeting", "passed": True, "detail": "File created"}],
+                        "recommended_next_instruction": "",
+                    }
+                ),
+            }
             finish_reason = "stop"
         return httpx.Response(
             200,
@@ -144,7 +217,10 @@ def test_real_adapter_http_tool_cycle_without_network(state, monkeypatch, thinki
             "DeepSeekChatModel",
             lambda **kwargs: real_class(http_client=client, **kwargs),
         )
-        monkeypatch.setattr(cli, "create_model", providers.create_model)
-        assert run_task("创建 hello.txt", state) == "文件已创建"
-    assert len(requests) == 2
+        monkeypatch.setattr(nodes, "create_model", providers.create_model)
+        monkeypatch.setattr(code_agent, "create_model", providers.create_model)
+        answer = run_task("创建 hello.txt", state)
+        assert "文件已创建" in answer
+        assert "Status: PASSED" in answer
+    assert len(requests) == 5
     assert (state.workspace / "hello.txt").read_text(encoding="utf-8") == "你好"

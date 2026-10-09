@@ -1,7 +1,7 @@
 # MokioClaw
 
-使用 Typer 与 LangChain 的 Python CLI 编程助手，采用 `src` 项目布局。
-需要 Python 3.11+。默认使用 DeepSeek，无需 OpenAI API Key；也可切换回 OpenAI。
+使用 Typer、LangChain 与 LangGraph 的 Python CLI 编程助手，采用 `src` 项目布局。
+需要 Python 3.11+。默认使用 DeepSeek，也可切换为智谱 GLM 或 OpenAI。
 
 ## 安装与运行
 
@@ -25,24 +25,33 @@ mokioclaw --help
 
 未指定 `--workspace` 时，自动创建当前目录下的 `workspace/`；指定的目录不存在时也会创建。
 `.env` 从命令启动目录向父目录查找，不从任务 workspace 加载。系统环境变量优先于 `.env`。
-CLI 默认最多运行 20 次模型调用，可用 `--max-steps` 调整；工具结果回传模型直到生成最终答复。
+CLI 执行 `Planner → Verifier → Final` 工作流。Planner 发布计划后通过工具委托
+`searchAgent` 研究、`codeAgent` 实现；搜索需要配置 `TAVILY_API_KEY`。
+验证失败时返回 Planner 修订，默认最多验证 3 次，可用 `--max-attempts` 调整。
+Planner、codeAgent 和验证器每次最多调用模型 10 轮，可用 `--max-steps` 调整；
+searchAgent 默认最多 4 轮。最终答复明确标记 `PASSED` 或 `FAILED`。
 错误退出码为 1，参数错误退出码为 2。
 
 ## 学习 Agent：查看每一轮执行过程
 
-默认开启学习日志，无需添加参数。日志按顺序展示
-`Decision -> Action -> Observation -> Context -> Continue / Final`：
-模型轮号、消息类型、行动说明、工具名、`tool_call_id`、输入参数、返回结果、状态和耗时。
+默认把过程日志保存到启动目录的 `logs/mokioclaw-时间戳-随机标识.log`，
+每次运行使用独立的 UTF-8 文件。终端只显示最终答复和日志路径。文件中的节点输出标记为
+`📋 Planner`、`🔎 Search Agent`、`🔧 Code Agent`、`✅/❌ Verifier`、`📝 Final`，
+并记录 Planner 的 `handoff` 委托指令。
+节点内部的 `Decision → Action → Observation → Context` 日志展示尝试次数、
+模型轮号、消息类型、行动说明、工具名、`tool_call_id`、输入参数、返回结果和状态。
 工具输入/输出中的中文会直接显示，Bash 返回值会展开为 JSON。
 
 ```powershell
 mokioclaw "创建 hello.txt，写入你好，然后读取确认内容"
-mokioclaw "读取 hello.py" --trace-limit 0  # 显示完整输入输出
-mokioclaw "读取 hello.py" --no-trace      # 只输出最终答复
+mokioclaw "读取 hello.py" --log-file ./logs/task.log  # 指定日志文件，追加记录
+mokioclaw "读取 hello.py" --no-trace                 # 关闭日志记录
+mokioclaw "创建带测试的模块" --max-attempts 5 --max-steps 10
 ```
 
-每个日志事件默认最多显示 4000 字符，截断不会影响回传模型的完整结果。
-学习日志写入 stderr，最终答复写入 stdout。Decision 展示可观测决策，
+日志默认完整保存。可用 `--trace-limit` 限制每条日志事件的字符数，0 表示不截断；
+这不会影响回传模型的完整结果。最终答复写入 stdout，日志文件路径提示写入 stderr。
+Decision 展示可观测决策，
 不打印模型内部推理字段。完整流程、图示和日志解读见 [Agent 循环学习说明](docs/agent-loop.md)。
 
 无需 API Key 的离线演示：
@@ -51,7 +60,7 @@ mokioclaw "读取 hello.py" --no-trace      # 只输出最终答复
 .\.venv\Scripts\python examples\trace_demo.py
 ```
 
-演示使用模拟模型与真实文件工具，在临时目录中完成三轮“写入、读取、最终答复”。
+演示使用模拟模型与真实文件工具，在临时目录中完成规划、写入、读取、独立验证和总结。
 
 ## DeepSeek 配置
 
@@ -77,7 +86,27 @@ DeepSeek 思考模式的工具调用要求完整回传 `reasoning_content`。
 
 切换 OpenAI 时设置 `MOKIOCLAW_PROVIDER=openai`，并配置 `OPENAI_API_KEY`，
 可选配置 `OPENAI_MODEL`（默认 `gpt-4o-mini`）和 `OPENAI_BASE_URL`。
-两套配置独立，不混用 API Key 或服务地址。
+各服务商配置独立，不混用 API Key 或服务地址。
+
+## 智谱 GLM-4.7-Flash 配置
+
+在 `.env` 中设置：
+
+```dotenv
+MOKIOCLAW_PROVIDER=zhipu
+ZHIPU_API_KEY=你的智谱_API_Key
+ZHIPU_MODEL=glm-4.7-flash
+ZHIPU_BASE_URL=https://open.bigmodel.cn/api/paas/v4/
+ZHIPU_THINKING=disabled
+```
+
+模型名称与接口地址来自[智谱官方文档](https://docs.bigmodel.cn/cn/guide/models/free/glm-4.7-flash)。
+通过现有 OpenAI 兼容接口接入，无需安装额外 SDK。Planner、searchAgent、
+codeAgent 和 verifier 会统一使用选中的 provider，Tavily 搜索仍使用独立的
+`TAVILY_API_KEY`。默认关闭思考模式，需要时设置 `ZHIPU_THINKING=enabled`；
+非流式工具调用会保留并回传 `reasoning_content`，日志不显示内部推理字段。
+系统环境变量优先于 `.env`；在已有 PowerShell 中切换时，若之前设置过
+`$env:MOKIOCLAW_PROVIDER`，也需要将它更新为 `zhipu`。
 
 ## 工具接口
 
@@ -107,7 +136,8 @@ tools = build_tools(state)
 model = create_model().bind_tools(tools)
 ```
 
-`bind_tools()` 负责提供工具定义，实际执行工具和回传结果由 CLI 循环完成，
+`bind_tools()` 负责提供工具定义，实际执行工具和回传结果由图节点完成。
+`core/agent.py` 统一图事件格式，CLI 消费事件并保存日志，
 采用 LangChain 统一消息接口；模型接入使用
 [ChatDeepSeek](https://docs.langchain.com/oss/python/integrations/chat/deepseek) 或
 [ChatOpenAI](https://docs.langchain.com/oss/python/integrations/chat/openai)。

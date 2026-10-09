@@ -5,15 +5,18 @@ build-backend = "hatchling.build"
 [project]
 name = "mokioclaw"
 version = "0.1.0"
-description = "A workspace-oriented coding agent with DeepSeek/OpenAI and a Typer CLI"
+description = "A workspace-oriented coding agent with DeepSeek/OpenAI/Zhipu and a Typer CLI"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
   "typer>=0.16,<1",
   "langchain-core>=1,<2",
+  "langgraph>=1,<2",
   "langchain-openai>=1,<2",
   "langchain-deepseek>=1.1.1,<2",
+  "pydantic>=2.7,<3",
   "python-dotenv>=1,<2",
+  "tavily-python>=0.7,<1",
 ]
 
 [project.optional-dependencies]

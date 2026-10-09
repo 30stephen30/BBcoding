@@ -32,6 +32,31 @@ def test_cli_help_needs_no_api_key(monkeypatch):
     result = runner.invoke(cli.app, ["--help"])
     assert result.exit_code == 0
     assert "--workspace" in result.output
+    assert "--max-attempts" in result.output
+    assert "--log-file" in result.output
+
+
+def test_cli_passes_context_budget(tmp_path, monkeypatch):
+    captured = {}
+
+    def run_task(task, state, **kwargs):
+        captured.update(kwargs)
+        return "Done"
+
+    monkeypatch.setattr(cli, "run_task", run_task)
+    result = runner.invoke(
+        cli.app,
+        [
+            "Task",
+            "--workspace",
+            str(tmp_path / "workspace"),
+            "--context-token-limit",
+            "128000",
+            "--no-trace",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["context_token_limit"] == 128000
 
 
 @pytest.mark.parametrize("explicit_workspace", [True, False])
@@ -39,6 +64,7 @@ def test_cli_creates_workspace_and_completes_real_tool_cycle(
     tmp_path,
     monkeypatch,
     explicit_workspace,
+    mock_workflow,
 ):
     monkeypatch.chdir(tmp_path)
     model = FakeModel(
@@ -63,7 +89,7 @@ def test_cli_creates_workspace_and_completes_real_tool_cycle(
             AIMessage(content="完成了"),
         ]
     )
-    monkeypatch.setattr(cli, "create_model", lambda: model)
+    mock_workflow(model)
     args = ["创建 hello.txt"]
     workspace = tmp_path / ("custom" if explicit_workspace else "workspace")
     if explicit_workspace:
@@ -77,7 +103,7 @@ def test_cli_creates_workspace_and_completes_real_tool_cycle(
     assert results[1].content == "hello"
 
 
-def test_unknown_tool_is_reported_to_model(state, monkeypatch):
+def test_unknown_tool_is_reported_to_model(state, mock_workflow):
     model = FakeModel(
         [
             AIMessage(
@@ -94,8 +120,8 @@ def test_unknown_tool_is_reported_to_model(state, monkeypatch):
             AIMessage(content="recovered"),
         ]
     )
-    monkeypatch.setattr(cli, "create_model", lambda: model)
-    assert cli.run_task("task", state) == "recovered"
+    mock_workflow(model)
+    assert "recovered" in cli.run_task("task", state)
     message = model.histories[1][-1]
     assert message.status == "error"
     assert message.tool_call_id == "unknown"
@@ -116,7 +142,7 @@ def test_cli_rejects_empty_task():
     assert result.exit_code == 2
 
 
-def test_step_limit_is_enforced(state, monkeypatch):
+def test_step_limit_is_enforced(state, mock_workflow):
     model = FakeModel(
         [
             AIMessage(
@@ -132,9 +158,46 @@ def test_step_limit_is_enforced(state, monkeypatch):
             )
         ]
     )
-    monkeypatch.setattr(cli, "create_model", lambda: model)
-    with pytest.raises(RuntimeError, match="within 1 model steps"):
-        cli.run_task("task", state, max_steps=1)
+    mock_workflow(model, passed=False)
+    answer = cli.run_task("task", state, max_steps=1, max_attempts=1)
+    assert "Status: FAILED" in answer
+    assert "within 1 model steps" in answer
+    assert len(model.histories) == 1
+
+
+@pytest.mark.parametrize("max_attempts", [1, 4])
+def test_cli_forwards_attempt_limit(tmp_path, monkeypatch, max_attempts):
+    captured = {}
+
+    def run(task, state, **kwargs):
+        captured.update(kwargs)
+        return "finished"
+
+    monkeypatch.setattr(cli, "run_task", run)
+    result = runner.invoke(
+        cli.app, ["task", "--workspace", str(tmp_path), "--max-attempts", str(max_attempts)]
+    )
+    assert result.exit_code == 0
+    assert captured["max_attempts"] == max_attempts
+
+
+def test_cli_default_attempt_limit(tmp_path, monkeypatch):
+    captured = {}
+
+    def run(task, state, **kwargs):
+        captured.update(kwargs)
+        return "finished"
+
+    monkeypatch.setattr(cli, "run_task", run)
+    result = runner.invoke(cli.app, ["task", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert captured["max_attempts"] == 3
+
+
+@pytest.mark.parametrize("flag", ["--max-attempts", "--max-steps"])
+def test_cli_rejects_invalid_limits(flag):
+    result = runner.invoke(cli.app, ["task", flag, "0"])
+    assert result.exit_code == 2
 
 
 def test_provider_dotenv_and_environment_precedence(tmp_path, monkeypatch):
