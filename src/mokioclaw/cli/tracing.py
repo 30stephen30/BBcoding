@@ -2,7 +2,7 @@
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, TextIO
@@ -78,10 +78,58 @@ class ConsoleTrace:
     enabled: bool = True
     char_limit: int = 4000
     stream: TextIO | None = None
+    token_stats: dict[str, dict] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.char_limit < 0:
             raise ValueError("trace_limit must be >= 0")
+        self.token_stats = {}
+
+    def _accumulate_tokens(self, node: str, usage: dict | None) -> None:
+        """Accumulate input/output token counts and cache hit/miss per node."""
+        entry = self.token_stats.setdefault(
+            node,
+            {
+                "calls": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read": 0,
+                "cache_creation": 0,
+            },
+        )
+        entry["calls"] += 1
+        if usage:
+            entry["input_tokens"] += int(usage.get("input_tokens") or 0)
+            entry["output_tokens"] += int(usage.get("output_tokens") or 0)
+            details = usage.get("input_token_details") or {}
+            entry["cache_read"] += int(details.get("cache_read") or 0)
+            entry["cache_creation"] += int(details.get("cache_creation") or 0)
+
+    def token_summary(self) -> str:
+        """Render a per-node token usage summary; empty string when no calls were seen."""
+        if not self.token_stats:
+            return ""
+        rows = [
+            f"{'节点':<12}{'调用次数':>8}{'输入 tokens':>14}{'缓存命中':>12}"
+            f"{'缓存未命中':>12}{'输出 tokens':>14}"
+        ]
+        total_calls = total_in = total_out = total_read = total_creation = 0
+        for node, stats in self.token_stats.items():
+            rows.append(
+                f"{node:<12}{stats['calls']:>8}{stats['input_tokens']:>14}"
+                f"{stats['cache_read']:>12}{stats['cache_creation']:>12}"
+                f"{stats['output_tokens']:>14}"
+            )
+            total_calls += stats["calls"]
+            total_in += stats["input_tokens"]
+            total_out += stats["output_tokens"]
+            total_read += stats["cache_read"]
+            total_creation += stats["cache_creation"]
+        rows.append(
+            f"{'总计':<12}{total_calls:>8}{total_in:>14}{total_read:>12}"
+            f"{total_creation:>12}{total_out:>14}"
+        )
+        return "\n=== Token 用量汇总 ===\n" + "\n".join(rows)
 
     def emit_event(self, event: AgentEvent) -> None:
         """Render uniform agent events without leaking provider reasoning metadata."""
@@ -113,6 +161,7 @@ class ConsoleTrace:
         elif kind == "model_response":
             message = data["message"]
             invalid = message.get("invalid_tool_calls", [])
+            self._accumulate_tokens(node, message.get("token_usage"))
             self.emit(
                 f"{prefix} [轮 {event['step']}] "
                 + ("Error：工具请求参数无效" if invalid else "Decision：模型已返回"),

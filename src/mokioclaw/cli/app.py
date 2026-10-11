@@ -47,6 +47,12 @@ def run_task(
             observer.emit_event(event)
             if event["type"] == "node_update" and event["node"] == "final":
                 final_answer = event["data"]["final_answer"]
+        token_summary = observer.token_summary()
+        if token_summary:
+            if stream is not None:
+                typer.echo(token_summary, file=stream, err=True)
+                stream.flush()
+            typer.echo(token_summary, err=True)
     return final_answer
 
 
