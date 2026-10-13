@@ -1,16 +1,28 @@
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 
 from mokioclaw.core.agent import run_agent
+from mokioclaw.core.approval import ApprovalDecision, ApprovalRequest
 from mokioclaw.core.state import RuntimeState
 from mokioclaw.graph.context import DEFAULT_CONTEXT_TOKEN_LIMIT
 
 from .tracing import ConsoleTrace, default_log_path
 
 app = typer.Typer(help="MokioClaw: execute a task using workspace tools.", no_args_is_help=True)
+
+
+def _request_approval(request: ApprovalRequest) -> ApprovalDecision:
+    """Show the risky command and obtain an explicit terminal decision."""
+    typer.echo(f"Approval {request.id}: {request.risk_reason}", err=True)
+    typer.echo(request.command, err=True)
+    try:
+        approved = typer.confirm("Approve this command?", default=False, err=True)
+    except typer.Abort:
+        return ApprovalDecision(False, "Approval declined or input unavailable")
+    return ApprovalDecision(approved, "Approved by user" if approved else "Denied by user")
 
 
 def run_task(
@@ -23,6 +35,7 @@ def run_task(
     trace_limit: int = 0,
     log_file: Path | None = None,
     context_token_limit: int = DEFAULT_CONTEXT_TOKEN_LIMIT,
+    resume: bool = False,
 ) -> str:
     """Save workflow events to a log file and return the formatted final answer."""
     if trace_limit < 0:
@@ -37,12 +50,14 @@ def run_task(
         else nullcontext()
     ) as stream:
         observer = ConsoleTrace(enabled=trace, char_limit=trace_limit, stream=stream)
+        resume_options = {"resume": True} if resume else {}
         for event in run_agent(
             task,
             state,
             max_attempts=max_attempts,
             max_loops=max_steps,
             context_token_limit=context_token_limit,
+            **resume_options,
         ):
             observer.emit_event(event)
             if event["type"] == "node_update" and event["node"] == "final":
@@ -58,7 +73,10 @@ def run_task(
 
 @app.command()
 def main(
-    task: Annotated[str, typer.Argument(help="Task to complete (quote tasks containing spaces).")],
+    ctx: typer.Context,
+    task: Annotated[
+        str, typer.Argument(help="Task to complete (quote tasks containing spaces).")
+    ] = "",
     workspace: Annotated[
         Path | None,
         typer.Option("--workspace", "-w", help="Workspace path; defaults to ./workspace."),
@@ -66,7 +84,13 @@ def main(
     max_steps: Annotated[
         int, typer.Option(min=1, help="Maximum model turns per planner/codeAgent/verifier run.")
     ] = 10,
-    max_attempts: Annotated[int, typer.Option(min=1, help="Maximum verification attempts.")] = 3,
+    max_attempts: Annotated[
+        int, typer.Option("--max-attempts", min=1, help="Maximum verification attempts.")
+    ] = 3,
+    approval_mode: Annotated[
+        Literal["inline", "auto", "deny"],
+        typer.Option("--approval-mode", help="Approval policy for risky shell commands."),
+    ] = "inline",
     context_token_limit: Annotated[
         int, typer.Option(min=1, help="Context token budget; reserves 20% for output and tools.")
     ] = DEFAULT_CONTEXT_TOKEN_LIMIT,
@@ -82,12 +106,41 @@ def main(
         Path | None,
         typer.Option("--log-file", help="Log path; defaults to a unique file in ./logs/."),
     ] = None,
+    resume: Annotated[
+        Path | None, typer.Option("--resume", help="Restore a checkpoint from this workspace.")
+    ] = None,
+    checkpoint_mode: Annotated[
+        Literal["light", "strict", "off"],
+        typer.Option("--checkpoint-mode", help="Checkpoint mode: light, strict, or off."),
+    ] = "light",
+    trace_mode: Annotated[
+        Literal["on", "off"],
+        typer.Option("--trace-mode", help="Structured trace mode: on or off."),
+    ] = "on",
+    trace_id: Annotated[
+        str | None, typer.Option("--trace-id", help="Optional unique ID for this execution trace.")
+    ] = None,
 ) -> None:
-    if not task.strip():
+    if not task.strip() and resume is None:
         raise typer.BadParameter("Task must not be empty.", param_hint="task")
+    if resume is not None and workspace is not None and resume.resolve() != workspace.resolve():
+        raise typer.BadParameter("--resume and --workspace must refer to the same workspace.")
     log_path = (log_file or default_log_path()).expanduser().resolve() if trace else None
+    effective_trace_mode = trace_mode
+    trace_mode_source = ctx.get_parameter_source("trace_mode")
+    if not trace and trace_mode_source is not None and trace_mode_source.name == "DEFAULT":
+        effective_trace_mode = "off"
     try:
-        state = RuntimeState(workspace=workspace or Path.cwd() / "workspace")
+        state = RuntimeState(
+            workspace=resume or workspace or Path.cwd() / "workspace",
+            checkpoint_mode=checkpoint_mode,
+            trace_mode=effective_trace_mode,
+            trace_id=trace_id,
+            approval_mode=approval_mode,
+            approval_handler=_request_approval if approval_mode == "inline" else None,
+            resume_from=resume.expanduser().resolve() if resume is not None else None,
+        )
+        resume_options = {"resume": True} if resume is not None else {}
         result = run_task(
             task,
             state,
@@ -97,6 +150,7 @@ def main(
             trace_limit=trace_limit,
             log_file=log_path,
             context_token_limit=context_token_limit,
+            **resume_options,
         )
     except Exception as exc:
         typer.echo(f"Error: {exc}", err=True)

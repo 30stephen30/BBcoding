@@ -32,6 +32,43 @@ Planner、codeAgent 和验证器每次最多调用模型 10 轮，可用 `--max-
 searchAgent 默认最多 4 轮。最终答复明确标记 `PASSED` 或 `FAILED`。
 错误退出码为 1，参数错误退出码为 2。
 
+用 `--approval-mode inline|auto|deny` 设置风险命令的审批模式，默认 `inline`。
+inline 在执行前显示命令和风险原因，等待终端确认，回车或无可用输入时拒绝。
+auto 自动放行，deny 直接拒绝；这两种模式不显示审批提示。
+
+```powershell
+mokioclaw "更新项目依赖" --approval-mode inline
+mokioclaw "检查项目" --approval-mode deny --checkpoint-mode strict --trace-mode on
+```
+
+## 断点保存与恢复
+
+CLI 默认使用 `light` 模式，在启动、节点完成和失败时保存检查点。
+需要本机可用的 Git；快照使用独立仓库，不修改项目的 Git HEAD 或暂存区。
+
+```powershell
+mokioclaw "创建带测试的模块" --workspace ./workspace --checkpoint-mode light
+mokioclaw "创建带测试的模块" --workspace ./workspace --checkpoint-mode strict
+mokioclaw --resume ./workspace
+mokioclaw "临时任务" --checkpoint-mode off
+```
+
+检查点保存在 workspace 的 `.mokioclaw/checkpoints/`：
+
+| 模式 | 保存内容 |
+| --- | --- |
+| `light` | `checkpoint.json` 状态摘要、`RECOVERY.md` 恢复指南、独立 Git 快照 |
+| `strict` | light 的内容，加上 `state.json` 完整状态和逐事件追加的 `events.jsonl` |
+| `off` | 不保存检查点 |
+
+恢复会还原快照文件，并移除快照之后新增的普通文件，保留项目 Git 元数据和检查点。
+快照包含被 `.gitignore` 忽略的普通文件，跳过符号链接和目录链接。
+工作流从已保存的上下文重新规划；不会恢复正在运行的进程。
+`strict` 保留完整消息记录，`light` 使用状态摘要重建恢复上下文。
+恢复保留尝试次数；如果尝试预算已用完，会提供至少一次新的验证机会。
+通过 Python API 使用时，`RuntimeState` 默认关闭检查点，可传入
+`checkpoint_mode="light"` 或 `"strict"` 启用。
+
 ## 学习 Agent：查看每一轮执行过程
 
 默认把过程日志保存到启动目录的 `logs/mokioclaw-时间戳-随机标识.log`，
@@ -61,6 +98,23 @@ Decision 展示可观测决策，
 ```
 
 演示使用模拟模型与真实文件工具，在临时目录中完成规划、写入、读取、独立验证和总结。
+
+### 执行追踪文件
+
+CLI 默认同时在 workspace 的 `.mokioclaw/traces/<trace_id>/` 保存结构化追踪：
+`events.jsonl` 逐行记录事件，`trace.json` 汇总执行状态、时间、节点访问次数、工具调用与失败次数、
+审批、检查点和委托次数，`timeline.md` 提供人类可读的时间线。
+摘要保留前 20 条和后 80 条事件，超过部分标明省略数量；完整记录保存在 `events.jsonl`。
+追踪目录不会进入工作区检查点，也不会在恢复时被删除。
+
+```powershell
+mokioclaw "创建模块" --trace-mode on
+mokioclaw "创建模块" --trace-mode off  # 只关闭结构化追踪
+mokioclaw "创建模块" --no-trace       # 同时关闭过程日志与结构化追踪
+```
+
+可用 `--trace-id` 指定唯一 ID；已有 ID 不会被覆盖。默认自动生成新 ID。
+Python API 可用 `RuntimeState(..., trace_mode="on", trace_id="my-run")` 启用追踪。
 
 ## DeepSeek 配置
 
@@ -141,6 +195,21 @@ model = create_model().bind_tools(tools)
 采用 LangChain 统一消息接口；模型接入使用
 [ChatDeepSeek](https://docs.langchain.com/oss/python/integrations/chat/deepseek) 或
 [ChatOpenAI](https://docs.langchain.com/oss/python/integrations/chat/openai)。
+
+Python 流式入口 `core.agent.stream_agent_events` 默认开启 light 检查点和执行追踪：
+
+```python
+from mokioclaw.core.agent import stream_agent_events
+
+for event in stream_agent_events("创建 hello.py", workspace="workspace"):
+    print(event["type"], event["event"])
+```
+
+返回事件包装为 `custom_event` 或 `graph_event`，`event` 保留工作流原始事件。
+可传入 `approval_mode="inline"`、`"auto"` 或 `"deny"`；inline 回调
+`approval_handler(request)` 应返回 `ApprovalDecision`。这些配置同时作用于代码代理工具和验证命令。
+传入 `resume_workspace="workspace"` 可恢复已保存任务；任务字符串为空时沿用原任务。
+`KeyboardInterrupt` 会先保存 `interrupted` 检查点和追踪，再向调用方传播。
 
 ## 路径与命令边界
 

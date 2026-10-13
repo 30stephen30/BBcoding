@@ -1,11 +1,13 @@
 import importlib
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 from typer.testing import CliRunner
 
 from mokioclaw.core import RuntimeState
+from mokioclaw.tools.bash_tool import BashTool
 
 cli = importlib.import_module("mokioclaw.cli.app")
 provider = importlib.import_module("mokioclaw.providers.openai_provider")
@@ -34,6 +36,10 @@ def test_cli_help_needs_no_api_key(monkeypatch):
     assert "--workspace" in result.output
     assert "--max-attempts" in result.output
     assert "--log-file" in result.output
+    assert "--approval-mode" in result.output
+    assert "--checkpoint-mode" in result.output
+    assert "--trace-mode" in result.output
+    assert "--resume" in result.output
 
 
 def test_cli_passes_context_budget(tmp_path, monkeypatch):
@@ -240,3 +246,107 @@ def test_runtime_state_rejects_file_as_workspace(tmp_path):
     path.write_text("file")
     with pytest.raises((ValueError, FileExistsError)):
         RuntimeState(Path(path))
+
+
+@pytest.mark.parametrize("approval_mode", ["inline", "auto", "deny"])
+def test_cli_passes_all_execution_modes(state, monkeypatch, approval_mode):
+    captured = {}
+
+    def run(task, runtime, **kwargs):
+        captured.update(runtime=runtime, **kwargs)
+        return "done"
+
+    monkeypatch.setattr(cli, "run_task", run)
+    result = runner.invoke(cli.app, [
+        "Task", "-w", str(state.workspace), "--approval-mode", approval_mode,
+        "--checkpoint-mode", "strict", "--trace-mode", "off", "--max-attempts", "5",
+    ])
+    assert result.exit_code == 0, result.output
+    runtime = captured["runtime"]
+    assert runtime.workspace == state.workspace
+    assert runtime.approval_mode == approval_mode
+    assert runtime.checkpoint_mode == "strict"
+    assert runtime.trace_mode == "off"
+    assert captured["max_attempts"] == 5
+    assert (runtime.approval_handler is cli._request_approval) == (approval_mode == "inline")
+
+
+def test_cli_default_modes_and_no_trace_compatibility(state, monkeypatch):
+    captured = {}
+
+    def run(task, runtime, **kwargs):
+        captured["runtime"] = runtime
+        return "done"
+
+    monkeypatch.setattr(cli, "run_task", run)
+    args = ["Task", "--workspace", str(state.workspace)]
+    assert runner.invoke(cli.app, args).exit_code == 0
+    runtime = captured["runtime"]
+    assert (runtime.approval_mode, runtime.checkpoint_mode, runtime.trace_mode) == (
+        "inline", "light", "on"
+    )
+    assert runner.invoke(cli.app, [*args, "--no-trace"]).exit_code == 0
+    assert captured["runtime"].trace_mode == "off"
+    assert runner.invoke(cli.app, [*args, "--no-trace", "--trace-mode", "on"]).exit_code == 0
+    assert captured["runtime"].trace_mode == "on"
+
+
+@pytest.mark.parametrize("flag", ["--approval-mode", "--checkpoint-mode", "--trace-mode"])
+def test_cli_rejects_unknown_modes_before_running(state, monkeypatch, flag):
+    monkeypatch.setattr(cli, "run_task", lambda *args, **kwargs: pytest.fail("Must not run"))
+    result = runner.invoke(cli.app, ["Task", "--workspace", str(state.workspace), flag, "invalid"])
+    assert result.exit_code == 2
+    assert "invalid" in result.output
+    assert not (state.workspace / ".mokioclaw").exists()
+
+
+@pytest.mark.parametrize(
+    "answer,approved", [("y\n", True), ("n\n", False), ("\n", False), ("", False)]
+)
+def test_cli_inline_approval_obtains_explicit_decision(state, monkeypatch, answer, approved):
+    captured = {}
+    popen = MagicMock()
+    process = popen.return_value.__enter__.return_value
+    process.communicate.return_value = ("done", "")
+    process.returncode = 0
+    monkeypatch.setattr("mokioclaw.tools.bash_tool._shell_command",
+                        lambda command: ("bash", ["unused"]))
+    monkeypatch.setattr("mokioclaw.tools.bash_tool.subprocess.Popen", popen)
+
+    def run(task, runtime, **kwargs):
+        captured["result"] = BashTool(runtime).run("uv sync")
+        return "done"
+
+    monkeypatch.setattr(cli, "run_task", run)
+    result = runner.invoke(cli.app, ["Task", "--workspace", str(state.workspace), "--no-trace"],
+                           input=answer)
+    assert result.exit_code == 0, result.output
+    assert captured["result"]["approved"] is approved
+    assert popen.call_count == int(approved)
+    assert "uv sync" in result.stderr
+    assert "Approve this command?" in result.stderr
+
+
+@pytest.mark.parametrize("mode,approved", [("auto", True), ("deny", False)])
+def test_cli_auto_and_deny_do_not_prompt(state, monkeypatch, mode, approved):
+    captured = {}
+    popen = MagicMock()
+    process = popen.return_value.__enter__.return_value
+    process.communicate.return_value = ("done", "")
+    process.returncode = 0
+    monkeypatch.setattr("mokioclaw.tools.bash_tool._shell_command",
+                        lambda command: ("bash", ["unused"]))
+    monkeypatch.setattr("mokioclaw.tools.bash_tool.subprocess.Popen", popen)
+    monkeypatch.setattr(cli.typer, "confirm",
+                        lambda *args, **kwargs: pytest.fail("Must not prompt"))
+
+    def run(task, runtime, **kwargs):
+        captured["result"] = BashTool(runtime).run("uv sync")
+        return "done"
+
+    monkeypatch.setattr(cli, "run_task", run)
+    result = runner.invoke(cli.app, ["Task", "--workspace", str(state.workspace),
+                                   "--approval-mode", mode, "--no-trace"])
+    assert result.exit_code == 0, result.output
+    assert captured["result"]["approved"] is approved
+    assert popen.call_count == int(approved)

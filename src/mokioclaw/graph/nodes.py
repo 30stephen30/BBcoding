@@ -92,10 +92,43 @@ def _verifier_input(context: dict, memory: LayeredMemory) -> str:
 
 
 def _json_content(content: str) -> Any:
-    content = content.strip()
-    if content.startswith("```") and content.endswith("```"):
-        content = content.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-    return json.loads(content)
+    """Parse a model's JSON reply, tolerating code fences, UTF-8 BOM and prose.
+
+    Raises a clear ValueError (not a bare JSONDecodeError) when no JSON payload
+    can be found, and recovers real JSON even when the model wrapped it in
+    explanatory text. BOM stripping fixes Windows PowerShell 'Out-File -Encoding
+    utf8' artifacts (EF BB BF prefix) that made strict parsers fail at byte 1.
+    """
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Model returned empty JSON content")
+    text = content.strip().lstrip("\ufeff").strip()
+    if text.startswith("```") and text.endswith("```"):
+        text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+        text = text.strip().lstrip("\ufeff").strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        # Tolerate prose around a single JSON object/array: scan with raw_decode.
+        decoder = json.JSONDecoder()
+        idx = 0
+        n = len(text)
+        while idx < n:
+            while idx < n and text[idx] in " \t\r\n":
+                idx += 1
+            if idx >= n:
+                break
+            if text[idx] in "{[":
+                try:
+                    obj, _end = decoder.raw_decode(text, idx)
+                    return obj
+                except json.JSONDecodeError:
+                    idx += 1  # skip the malformed chunk and keep scanning
+            else:
+                idx += 1
+        raise ValueError(
+            "Model returned unparseable JSON content "
+            f"(first 80 chars: {text[:80]!r})"
+        ) from None
 
 
 def _plan_update(payload: Any, state: MokioGraphState) -> dict:
