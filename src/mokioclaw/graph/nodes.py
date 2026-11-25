@@ -18,6 +18,7 @@ from pydantic import BaseModel, StrictBool
 
 from mokioclaw.agents.code_agent import run_code_agent
 from mokioclaw.agents.search_agent import run_search_agent
+from mokioclaw.core.session import build_session_context
 from mokioclaw.prompts.stage2 import ACTOR_PROMPT
 from mokioclaw.prompts.stage3 import PLANNER_PROMPT, VERIFIER_PROMPT
 from mokioclaw.prompts.stage4 import CONTEXT_COMPRESSION_PROMPT
@@ -70,6 +71,7 @@ def _context(state: MokioGraphState) -> dict:
     return {
         "task": state["task"],
         "workspace": str(state["runtime"].workspace),
+        "session_context": state.get("session_context", ""),
         "plan_summary": state.get("plan_summary", ""),
         "todos": state.get("todos", []),
         "acceptance_criteria": state.get("acceptance_criteria", []),
@@ -237,6 +239,136 @@ def _specialist_observation(result: dict) -> dict:
         for key in ("ok", "summary", "queries", "sources", "todos", "error")
         if key in result
     }
+
+
+INTENT_ROUTER_PROMPT = """You are the intent router for MokioClaw.
+Classify the user's latest input into exactly one route:
+- chat: greetings, thanks, identity/help questions, ordinary conceptual Q&A,
+  or conversational messages that do not need workspace access.
+- workflow: any request that needs creating/editing/reading files, running commands,
+  installing packages, searching the web, checking the current project, verifying a
+  result, or producing a concrete deliverable.
+When session context is provided, use it only to understand whether the latest
+input is a continuation of prior coding work. A short follow-up like "继续",
+"修一下", or "运行测试" should be workflow if it refers to prior workspace work.
+Return only JSON with this shape:
+{"route":"chat"|"workflow","reason":"brief reason","confidence":0.0}
+If uncertain, choose workflow.
+"""
+
+CHAT_RESPONDER_PROMPT = """You are MokioClaw's lightweight chat node.
+Answer the user directly and concisely. Do not claim that you read files,
+searched the web, ran commands, edited files, or inspected the workspace.
+If the user asks for work requiring tools or project context, say that it
+should be handled by the workflow route.
+If session context is provided, you may use the recent conversation summary to
+answer conversational follow-ups, but do not invent workspace facts.
+"""
+
+
+def _session_context(state: MokioGraphState) -> str:
+    """Session context for the entry nodes (persistent summary when a runtime is
+    available; otherwise a compact in-memory snapshot of the current state)."""
+    runtime = state.get("runtime")
+    if runtime is not None:
+        return build_session_context(runtime.workspace)
+    return json.dumps(
+        {
+            "session_id": state.get("session_id", ""),
+            "session_turn": state.get("session_turn", 0),
+            "context_summary": _short_text(state.get("context_summary", ""), 1600),
+            "recent_messages": bounded_transcript(state.get("messages", []), limit=2000)[-20:],
+        },
+        ensure_ascii=False,
+    )
+
+
+def intent_router_node(state: MokioGraphState) -> dict:
+    """
+    1. 用 LLM 判断意图：chat 还是 workflow
+    2. 输入：INTENT_ROUTER_PROMPT + 用户输入 + session 上下文
+    3. LLM 返回 JSON: {"route": "chat"|"workflow", "reason": "...", "confidence": 0.0-1.0}
+    4. 如果 confidence < 0.55 或返回值无效，默认 workflow
+    5. 返回 {intent_route, intent_reason, intent_confidence}
+    """
+    user_input = state.get("task", "") or ""
+    messages = [
+        SystemMessage(content=INTENT_ROUTER_PROMPT),
+        HumanMessage(
+            content=json.dumps(
+                {"input": user_input, "session_context": _session_context(state)},
+                ensure_ascii=False,
+            )
+        ),
+    ]
+    try:
+        response = create_model().invoke(messages)
+        payload = _json_content(response.text)
+    except Exception:
+        payload = None
+    route = "workflow"
+    reason = ""
+    confidence = 0.0
+    if isinstance(payload, dict) and payload.get("route") in {"chat", "workflow"}:
+        route = payload["route"]
+        reason = str(payload.get("reason", ""))
+        try:
+            confidence = float(payload.get("confidence", 0.0))
+        except (TypeError, ValueError):
+            confidence = 0.0
+    if route == "chat" and confidence < 0.55:
+        # Uncertain chat calls fall back to the workflow route.
+        route = "workflow"
+    try:
+        writer = get_stream_writer()
+    except RuntimeError:
+        writer = None
+    if writer is not None:
+        writer(
+            {
+                "node": "intent_router",
+                "event": "intent_route",
+                "route": route,
+                "reason": reason,
+                "confidence": confidence,
+            }
+        )
+    return {
+        "intent_route": route,
+        "intent_reason": reason,
+        "intent_confidence": confidence,
+    }
+
+
+def chat_responder_node(state: MokioGraphState) -> dict:
+    """
+    轻量聊天分支，不调用任何工具：
+    1. 用 LLM 直接回复
+    2. 输入：CHAT_RESPONDER_PROMPT + 用户输入 + session 上下文
+    3. 返回 {chat_response, final_answer}
+    """
+    user_input = state.get("task", "") or ""
+    messages = [
+        SystemMessage(content=CHAT_RESPONDER_PROMPT),
+        HumanMessage(
+            content=json.dumps(
+                {"input": user_input, "session_context": _session_context(state)},
+                ensure_ascii=False,
+            )
+        ),
+    ]
+    response = create_model().invoke(messages)
+    chat_response = response.text
+    return {
+        "chat_response": chat_response,
+        "final_answer": chat_response,
+        # Record the exchange so later session context can answer conversational follow-ups.
+        "messages": [HumanMessage(content=user_input), response],
+    }
+
+
+def intent_route_fn(state: MokioGraphState) -> str:
+    return "chat_responder" if state.get("intent_route") == "chat" else "planner"
 
 
 def planner_node(state: MokioGraphState) -> dict:

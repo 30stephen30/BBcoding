@@ -95,7 +95,12 @@ class MokioGraphState(TypedDict, total=False):
     runtime: RuntimeState
     session_id: str
     session_turn: int
+    session_context: str
     messages: Annotated[list[BaseMessage], add_messages]
+    intent_route: str
+    intent_reason: str
+    intent_confidence: float
+    chat_response: str
     context_summary: str
     context_token_count: int
     context_token_limit: int

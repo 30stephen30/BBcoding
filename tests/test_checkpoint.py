@@ -139,6 +139,33 @@ def test_snapshot_leaves_project_git_head_and_index_unchanged(checkpoint_state):
                for item in workspace_manifest(state.workspace))
 
 
+def test_workspace_manifest_and_snapshot_skip_virtualenv_and_cache(checkpoint_state):
+    """.venv/node_modules/__pycache__ 等大目录必须被排除，否则快照被拖慢到分钟级。"""
+    state = checkpoint_state
+    (state.workspace / "real.py").write_text("print(1)", encoding="utf-8")
+    for name in (".venv", "node_modules", "__pycache__", ".idea", ".pytest_cache"):
+        directory = state.workspace / name
+        directory.mkdir()
+        (directory / "payload.bin").write_bytes(b"\x00" * 64)
+    paths = {item["path"] for item in workspace_manifest(state.workspace)}
+    assert "real.py" in paths
+    for name in (".venv", "node_modules", "__pycache__", ".idea", ".pytest_cache"):
+        assert f"{name}/payload.bin" not in paths
+    manager = CheckpointManager(state, "Task")
+    manager.save({})
+    payload = json.loads((manager.root / "checkpoint.json").read_text(encoding="utf-8"))
+    saved_paths = {item["path"] for item in payload["workspace_manifest"]}
+    assert "real.py" in saved_paths
+    for name in (".venv", "node_modules", "__pycache__", ".idea", ".pytest_cache"):
+        assert f"{name}/payload.bin" not in saved_paths
+    # 恢复快照不得删除被排除目录里的文件，也不得还原它们。
+    (state.workspace / "real.py").unlink()
+    (state.workspace / ".venv" / "payload.bin").write_bytes(b"\x01" * 64)
+    manager.load_resume_inputs(state)
+    assert (state.workspace / "real.py").exists()
+    assert (state.workspace / ".venv" / "payload.bin").read_bytes() == b"\x01" * 64
+
+
 def test_snapshot_retains_raw_bytes_with_git_attributes(checkpoint_state):
     state = checkpoint_state
     (state.workspace / ".gitattributes").write_text("*.txt text eol=lf\n", encoding="utf-8")

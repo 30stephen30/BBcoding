@@ -17,19 +17,22 @@ dependencies = [
   "pydantic>=2.7,<3",
   "python-dotenv>=1,<2",
   "tavily-python>=0.7,<1",
+  "textual>=1,<3",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8,<10", "ruff>=0.12,<1"]
+dev = ["pytest>=8,<10", "pytest-asyncio>=1,<2", "ruff>=0.12,<1"]
 
 [project.scripts]
 mokioclaw = "mokioclaw.cli.app:app"
+mokioclaw-tui = "mokioclaw.cli.tui.app:run"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mokioclaw"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_mode = "auto"
 
 [tool.ruff]
 target-version = "py311"

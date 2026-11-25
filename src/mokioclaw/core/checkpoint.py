@@ -50,9 +50,17 @@ def _write_json(path: Path, payload: dict) -> None:
     temporary.replace(path)
 
 
+# 快照/恢复跳过的大目录：虚拟环境、依赖与缓存不属于工作产物，
+# 纳入会把每次 checkpoint 拖到分钟级（数千文件逐个 git hash-object）。
+_IGNORED_DIRS = frozenset({
+    ".git", ".venv", "venv", "node_modules", "__pycache__", ".idea",
+    ".pytest_cache", ".ruff_cache", ".mypy_cache", ".cache",
+})
+
+
 def _excluded(parts: tuple[str, ...]) -> bool:
     lowered = tuple(part.lower() for part in parts)
-    return ".git" in lowered or (
+    return any(part in _IGNORED_DIRS for part in lowered) or (
         len(lowered) >= 2 and lowered[0] == ".mokioclaw"
         and lowered[1] in {"checkpoints", "traces"}
     )

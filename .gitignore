@@ -13,3 +13,4 @@ dist/
 build/
 workspace/
 logs/
+env-check.log

@@ -3,15 +3,27 @@
 import json
 import sys
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any, TypedDict
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langgraph.graph.message import add_messages
 
 from mokioclaw.graph.context import DEFAULT_CONTEXT_TOKEN_LIMIT
-from mokioclaw.graph.workflow import build_workflow
+from mokioclaw.graph.workflow import (
+    build_complex_workflow,
+    build_entry_workflow,
+    build_workflow,
+)
 
 from .checkpoint import CheckpointManager
+from .session import (
+    append_assistant_turn,
+    append_user_turn,
+    build_session_context,
+    load_or_create_session,
+    save_session,
+)
 from .state import RuntimeState, create_runtime
 from .trace import TraceRecorder
 
@@ -149,6 +161,163 @@ def stream_agent_events(
         current_state["last_error"] = f"{type(exc).__name__}: {exc}"
         trace.record_custom_event({"type": "error", "node": latest_node,
                                    "data": {"error": current_state["last_error"]}})
+        raise
+    finally:
+        pending_error = sys.exception()
+        try:
+            try:
+                save_checkpoint(status=status)
+            finally:
+                trace.end(status=status, latest_node=latest_node, final_state=current_state)
+        except Exception as cleanup_error:
+            if pending_error is None:
+                raise
+            pending_error.add_note(f"Could not finalize persistence: {cleanup_error}")
+
+
+def stream_session_events(
+    task,
+    *,
+    session_workspace=None,
+    max_attempts=3,
+    approval_mode="inline",
+    approval_handler=None,
+    checkpoint_mode="light",
+    resume_workspace=None,
+    trace_mode="on",
+    max_loops=10,
+    context_token_limit=DEFAULT_CONTEXT_TOKEN_LIMIT,
+):
+    """Stream one multi-turn session turn: user turn -> intent router -> chat or workflow.
+
+    1. Loads or creates the persistent session under
+       ``<session_workspace>/.mokioclaw/session`` (defaults to ``./workspace``).
+    2. Records the user turn and builds the session context (current workspace
+       file list plus recent conversation summaries).
+    3. Runs the entry graph (intent_router -> chat_responder or workflow).
+       - chat: replies directly and records the assistant turn.
+       - workflow: runs build_complex_workflow() and records the assistant turn.
+    Yields the same ``custom_event``/``graph_event`` envelopes as
+    stream_agent_events plus a ``session_event`` record for each recorded turn.
+    """
+    if not task.strip():
+        raise ValueError("Task must not be empty")
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be >= 1")
+    workspace = (
+        Path(session_workspace).expanduser().resolve()
+        if session_workspace is not None
+        else Path.cwd() / "workspace"
+    )
+    runtime = create_runtime(
+        workspace,
+        approval_mode=approval_mode,
+        approval_handler=approval_handler,
+        checkpoint_mode=checkpoint_mode,
+        resume_from=resume_workspace,
+        trace_mode=trace_mode,
+    )
+    # A resumed run operates in the saved workspace, so the session lives there too.
+    workspace = runtime.workspace
+    manager = CheckpointManager(runtime, task=task)
+    trace = TraceRecorder(runtime, task=task)
+    session = load_or_create_session(workspace)
+    turn = append_user_turn(session, task)
+    session_context = build_session_context(workspace, session)
+    save_session(workspace, session)
+    inputs = {
+        "task": task,
+        "runtime": runtime,
+        "messages": [],
+        "session_id": session["session_id"],
+        "session_turn": turn,
+        "session_context": session_context,
+        "attempts": 0,
+        "max_attempts": max_attempts,
+        "max_loops": max_loops,
+        "context_token_limit": context_token_limit,
+    }
+    current_state = dict(inputs)
+    latest_node = "start"
+    status = "interrupted"
+    trace.start(inputs, resumed=False, resume_event=None)
+
+    def save_checkpoint(*, status, event=None):
+        saved = manager.save(current_state, status=status, latest_node=latest_node, event=event)
+        if saved is not None:
+            trace.record_custom_event(saved)
+        return saved
+
+    def stream_graph(workflow, recursion_limit):
+        nonlocal latest_node
+        for mode, event in workflow.stream(
+            current_state,
+            stream_mode=["updates", "custom"],
+            config={"recursion_limit": recursion_limit},
+        ):
+            if mode == "custom":
+                latest_node = event.get("node", event.get("from", latest_node))
+                message = event.get("message", event.get("data", {}).get("message"))
+                if isinstance(message, BaseMessage):
+                    _merge_graph_update(current_state, {"messages": [message]})
+                trace.record_custom_event(event)
+                if manager.mode == "strict" or _custom_event_needs_checkpoint(event):
+                    saved = save_checkpoint(status="running", event=event)
+                    if saved is not None:
+                        yield {"type": "custom_event", "event": saved}
+                yield {"type": "custom_event", "event": event}
+            elif mode == "updates":
+                for node, update in event.items():
+                    if node == "__interrupt__":
+                        raise RuntimeError("Workflow interrupted before producing a final answer")
+                    latest_node = node
+                    _merge_graph_update(current_state, update)
+                trace.record_graph_update(event)
+                saved = save_checkpoint(status="running", event=event)
+                if saved is not None:
+                    yield {"type": "custom_event", "event": saved}
+                yield {"type": "graph_event", "event": event}
+
+    try:
+        save_checkpoint(status="started")
+        yield {
+            "type": "session_event",
+            "event": {"type": "user_turn", "turn": turn, "content": task},
+        }
+        for envelope in stream_graph(build_entry_workflow(), recursion_limit=8):
+            yield envelope
+        route = current_state.get("intent_route", "workflow")
+        if route == "chat":
+            answer = current_state.get("final_answer", "")
+            append_assistant_turn(
+                session, turn=turn, route="chat", content=answer, summary=answer
+            )
+        else:
+            for envelope in stream_graph(
+                build_complex_workflow(), recursion_limit=6 * max_attempts + 2
+            ):
+                yield envelope
+            answer = current_state.get("final_answer", "")
+            summary = current_state.get("last_actor_summary", "") or answer
+            append_assistant_turn(
+                session, turn=turn, route="workflow", content=answer, summary=summary
+            )
+        save_session(workspace, session)
+        yield {
+            "type": "session_event",
+            "event": {"type": "assistant_turn", "turn": turn, "route": route},
+        }
+        status = "finished"
+    except KeyboardInterrupt:
+        current_state["last_error"] = "KeyboardInterrupt"
+        trace.record_custom_event({"type": "interrupted", "node": latest_node})
+        raise
+    except Exception as exc:
+        status = "failed"
+        current_state["last_error"] = f"{type(exc).__name__}: {exc}"
+        trace.record_custom_event(
+            {"type": "error", "node": latest_node, "data": {"error": current_state["last_error"]}}
+        )
         raise
     finally:
         pending_error = sys.exception()
