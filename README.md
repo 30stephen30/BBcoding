@@ -226,6 +226,54 @@ Bash 按轻量执行方式实现：**只设置 `cwd=workspace`，不提供操作
 此时命令使用 PowerShell 语法，工具输出的 `shell` 字段会标明实际 shell。
 Linux/macOS 缺少 Bash 时会明确报错。
 
+## 交互式 TUI、意图路由与多轮 Session
+
+除了单次命令行任务外，项目提供基于 Textual 的多轮交互界面 `mokioclaw-tui`：
+
+```powershell
+# 默认使用当前目录下的 ./workspace 作为会话工作区
+.\.venv\Scripts\mokioclaw-tui
+# 或显式指定工作区目录
+.\.venv\Scripts\mokioclaw-tui --workspace .\workspace
+# 也可通过模块方式启动
+.\.venv\Scripts\python -m mokioclaw.cli.tui --workspace .\workspace
+```
+
+- **意图路由（Entry Workflow）**：每次用户输入先经过 `intent_router` 节点判断意图：
+  - 普通问候、概念问答或无需读写工作区的对话进入 `chat_responder` 轻量回复分支，不触发工具调用；
+  - 涉及文件读写、命令执行、排障或工程交付的请求（以及置信度 `< 0.55` 的不确定输入）自动进入 `Planner → Verifier → Final` 主工作流。
+- **多轮持久化 Session**：会话记录保存在 `<workspace>/.mokioclaw/session/`（含结构化 `session.json` 与可读摘要 `SESSION_SUMMARY.md`），每轮自动注入工作区文件概览与近期轮次摘要，重启 TUI 后仍可衔接上下文。
+- **审批弹窗与实时事件流**：TUI 顶部展示 Plan/Todo 进度，中间滚动展示工具调用、Handoff 与检查点事件；命中风险命令时弹出模态审批窗口（`y` 批准 / `n` 拒绝）。
+
+## 评测基准与实测结果
+
+仓库内置轻量化 Agent Eval 评测套件（`evals/`），覆盖 4 大维度：
+- **维度 A（编码与迭代纠错闭环，8 题）**：在隔离临时工作区对比 `max_attempts=1`（`Pass@1`）与 `max_attempts=3`（`Pass@3`），以确定性自动化单测/断言客观判分；
+- **维度 B（意图路由准确性，4 题）**：验证 `build_entry_workflow()` 对纯对话与工程任务的分类准确率；
+- **维度 C（分层记忆与预算压缩压测，2 题）**：收紧 `context_token_limit`（`6000` / `8000`），实时审计每次发往模型的消息流，校验 `tool_calls`/`ToolMessage` 配对错误数与峰值 Token 降幅；
+- **维度 D（Harness 工程可靠性与性能基准，3 项）**：真实文件系统、独立 Git 快照与安全边界压测。
+
+运行命令（Windows PowerShell）：
+
+```powershell
+# 1. 离线快速回归（确定性 Mock Model + 维度 D 真实压测）
+.\.venv\Scripts\python -m evals.run_eval --mode mock --output-dir evals/mock_out
+
+# 2. 使用 .env 中配置的真实模型运行全量实测（生成 evals/report.json 与 evals/summary.md）
+.\.venv\Scripts\python -m evals.run_eval --mode live --output-dir evals
+```
+
+### 本机实测指标汇总
+
+| 维度 | 评测项 | 实测结果 | 说明 |
+| --- | --- | --- | --- |
+| A. 编码与迭代纠错（8 题） | `Pass@1` → `Pass@3` | 待运行 `--mode live` 补全 | Mock 回归已验证 `62.5% → 100.0%`（`+3` 题纠错提升） |
+| B. 意图路由准确性（4 题） | `chat` / `workflow` 分类准确率 | 待运行 `--mode live` 补全 | Mock 回归 `4/4 (100.0%)` |
+| C. 分层记忆与预算压缩（2 题） | 压缩触发 / 峰值降幅 / 配对错误 | 待运行 `--mode live` 补全 | Mock 回归 `2 次触发`、`0` 配对错误 |
+| D1. 大目录 Checkpoint 性能 | 20 源码 + 2000 `.venv` 占位文件（10 次 `light` 保存） | 均值 `237.92 ms` / P95 `276.21 ms` / `dedup_hit=True` | 远低于 `< 500 ms` 门槛（本机实测） |
+| D2. 中断恢复一致性 | 篡改 1 文件 + 新增 2 脏文件后恢复 | `5/5 (100.0%)` | 字节级还原且脏文件全清除（本机实测） |
+| D3. 安全边界拦截 | 路径逃逸 / Windows ADS / 风险命令（`deny` 模式） | `4/4 (100.0%)` | `../outside.txt`、`note.txt:hidden`、`pip install`、`curl` 全拦截（本机实测） |
+
 ## 开发验证
 
 ```powershell

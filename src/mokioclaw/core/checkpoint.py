@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import zlib
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -120,6 +121,20 @@ def _git(workspace: Path, root: Path, *args: str, data: bytes | None = None) -> 
     return result.stdout
 
 
+def _store_git_blob(root: Path, content: bytes) -> bytes:
+    """Write a standard SHA-1 loose Git blob directly to avoid N subprocess spawns."""
+    header = f"blob {len(content)}\0".encode("ascii")
+    raw = header + content
+    object_id = hashlib.sha1(raw).hexdigest()
+    obj_path = root / "snapshot.git" / "objects" / object_id[:2] / object_id[2:]
+    if not obj_path.exists():
+        obj_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = obj_path.with_suffix(f".tmp-{os.getpid()}")
+        tmp_path.write_bytes(zlib.compress(raw, level=1))
+        tmp_path.replace(obj_path)
+    return object_id.encode("ascii")
+
+
 def snapshot_workspace_git(workspace: Path, root: Path, manifest: list[dict]) -> str:
     """Commit a separate snapshot without touching the project's index or HEAD."""
     if not (root / "snapshot.git" / "HEAD").exists():
@@ -131,7 +146,7 @@ def snapshot_workspace_git(workspace: Path, root: Path, manifest: list[dict]) ->
         content = path.read_bytes()
         if hashlib.sha256(content).hexdigest() != item["sha256"]:
             raise RuntimeError(f"Workspace changed during checkpoint: {item['path']}")
-        object_id = _git(workspace, root, "hash-object", "-w", "--stdin", data=content).strip()
+        object_id = _store_git_blob(root, content)
         mode = b"100755" if os.name != "nt" and path.stat().st_mode & 0o111 else b"100644"
         index.extend(mode + b" " + object_id + b"\t" + item["path"].encode("utf-8") + b"\0")
     if index:
