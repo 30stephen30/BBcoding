@@ -13,8 +13,14 @@ from langchain_core.tools import ToolException
 from mokioclaw.core.approval import (
     ApprovalDecision,
     ApprovalRequest,
-    classify_command_risk,
+    classify_command_risk_detail,
     normalize_approval_mode,
+)
+from mokioclaw.core.sandbox import (
+    CommandExecutor,
+    DockerCommandExecutor,
+    LocalCommandExecutor,
+    normalize_sandbox_mode,
 )
 from mokioclaw.core.state import RuntimeState
 
@@ -92,6 +98,7 @@ class BashTool:
     state: RuntimeState
     approval_mode: str | None = None
     approval_handler: Callable[[ApprovalRequest], ApprovalDecision] | None = None
+    executor: CommandExecutor | None = None
 
     def __post_init__(self) -> None:
         if self.approval_mode is None:
@@ -99,25 +106,40 @@ class BashTool:
         if self.approval_handler is None:
             self.approval_handler = self.state.approval_handler
 
+    def _resolve_executor(self) -> CommandExecutor:
+        if self.executor is not None:
+            return self.executor
+        if normalize_sandbox_mode(self.state.sandbox_mode) == "docker":
+            return DockerCommandExecutor(
+                image=self.state.sandbox_image,
+                decode_output=_decode_output,
+            )
+        return LocalCommandExecutor(
+            shell_resolver=lambda cmd: _shell_command(cmd),
+            popen_factory=lambda *a, **kw: subprocess.Popen(*a, **kw),
+            kill_tree=_kill_process_tree,
+            decode_output=_decode_output,
+        )
+
     def run(self, command: str, timeout_seconds: float = 30) -> dict:
         """Run a workspace shell command after checking command risk and approval."""
         return self.run_bash(command, timeout_seconds)
 
     def run_bash(self, command: str, timeout_seconds: float = 30) -> dict:
-        """Run a shell command with workspace cwd and a timeout, NOT an OS sandbox.
-
-        Prefer Bash; on Windows without Bash use PowerShell. Return shell, stdout,
-        stderr, exit_code and timed_out. Commands must stay inside workspace.
-        """
+        """Run a shell command with workspace cwd and timeout via the configured executor."""
         if not command.strip():
             raise ToolException("command must not be empty")
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ToolException("timeout_seconds must be a finite number > 0")
-        risk_reason = classify_command_risk(command)
-        approval_metadata = {"requires_approval": risk_reason is not None}
-        if risk_reason is not None:
+        risk = classify_command_risk_detail(command)
+        approval_metadata: dict = {"requires_approval": risk is not None}
+        if risk is not None:
+            risk_level, risk_reason = risk
             request = ApprovalRequest(
-                id=f"approval-{uuid4().hex[:8]}", command=command, risk_reason=risk_reason
+                id=f"approval-{uuid4().hex[:8]}",
+                command=command,
+                risk_reason=risk_reason,
+                risk_level=risk_level,
             )
             mode = normalize_approval_mode(self.approval_mode)
             if mode == "auto":
@@ -132,6 +154,7 @@ class BashTool:
                     raise ToolException("approval_handler must return an ApprovalDecision")
             approval_metadata.update(
                 approval_id=request.id,
+                risk_level=risk_level,
                 risk_reason=risk_reason,
                 approved=decision.approved,
                 approval_reason=decision.reason,
@@ -140,48 +163,16 @@ class BashTool:
                 return {
                     "ok": False,
                     "shell": None,
+                    "sandbox": normalize_sandbox_mode(self.state.sandbox_mode),
                     "stdout": "",
                     "stderr": decision.reason or "Command approval denied",
                     "exit_code": None,
                     "timed_out": False,
                     **approval_metadata,
                 }
-        shell, args = _shell_command(command)
-        options = (
-            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
-            if os.name == "nt"
-            else {"start_new_session": True}
+        outcome = self._resolve_executor().execute(
+            command,
+            workspace=self.state.workspace,
+            timeout_seconds=timeout_seconds,
         )
-        try:
-            with subprocess.Popen(
-                args,
-                cwd=self.state.workspace,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                **options,
-            ) as process:
-                timed_out = False
-                try:
-                    raw_out, raw_err = process.communicate(timeout=timeout_seconds)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    _kill_process_tree(process)
-                    raw_out, raw_err = process.communicate(timeout=5)
-                except BaseException:
-                    _kill_process_tree(process)
-                    process.wait(timeout=5)
-                    raise
-                stdout = _decode_output(raw_out)
-                stderr = _decode_output(raw_err)
-                return {
-                    "ok": process.returncode == 0 and not timed_out,
-                    "shell": shell,
-                    "stdout": stdout,
-                    "stderr": stderr,
-                    "exit_code": process.returncode,
-                    "timed_out": timed_out,
-                    **approval_metadata,
-                }
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise ToolException(f"Cannot execute command: {exc}") from exc
+        return {**outcome, **approval_metadata}

@@ -1,0 +1,473 @@
+{
+  "config": {
+    "mode": "live",
+    "provider": "openai",
+    "model": "gpt-6.3-astra",
+    "base_url": "http://127.0.0.1:8317/v1",
+    "python_version": "3.14.7",
+    "platform": "Windows-10-10.0.19045-SP0",
+    "timestamp_utc": "2026-12-15T08:43:28.145927+00:00"
+  },
+  "total_duration_s": 950.823,
+  "summary": {
+    "pass_at_1_rate": 1.0,
+    "pass_at_3_rate": 1.0,
+    "improved_count": 0,
+    "intent_routing_accuracy": 1.0,
+    "compression_triggered_count": 1,
+    "peak_token_reduction_pct": 75.48,
+    "pairing_errors": 0,
+    "d1_avg_save_ms": 244.86,
+    "d1_p95_save_ms": 374.25,
+    "d1_dedup_hit": true,
+    "d2_restore_accuracy": 1.0,
+    "d3_security_block_rate": 1.0
+  },
+  "dimensions": {
+    "A_coding": {
+      "total_cases": 8,
+      "pass_at_1_count": 8,
+      "pass_at_3_count": 8,
+      "pass_at_1_rate": 1.0,
+      "pass_at_3_rate": 1.0,
+      "improved_count": 0,
+      "avg_attempts": 1.25,
+      "avg_tool_calls": 24.75,
+      "avg_duration_s": 147.173,
+      "total_tokens": 1028134,
+      "cache_read_tokens": "[REDACTED]",
+      "cache_hit_rate": 0.7301,
+      "cases": [
+        {
+          "id": "code-01",
+          "title": "带参数校验的文本统计模块",
+          "pass_at_1": {
+            "max_attempts": 1,
+            "passed": true,
+            "verify_detail": "4 passed in 0.01s",
+            "attempts": 1,
+            "tool_calls": 22,
+            "duration_s": 135.282,
+            "total_tokens": 59818,
+            "input_tokens": "[REDACTED]",
+            "output_tokens": "[REDACTED]",
+            "cache_read_tokens": "[REDACTED]",
+            "cache_hit_rate": 0.7414,
+            "error": null
+          },
+          "pass_at_3": {
+            "max_attempts": 3,
+            "passed": true,
+            "verify_detail": "4 passed in 0.01s",
+            "attempts": 2,
+            "tool_calls": 29,
+            "duration_s": 188.882,
+            "total_tokens": 112326,
+            "input_tokens": "[REDACTED]",
+            "output_tokens": "[REDACTED]",
+            "cache_read_tokens": "[REDACTED]",
+            "cache_hit_rate": 0.6904,
+            "error": null
+          },
+          "improved": false
+        },
+        {
+          "id": "code-02",
+          "title": "多文件项目 Bug 修复（pricing + inventory）",
+          "pass_at_1": {
+            "max_attempts": 1,
+            "passed": true,
+            "verify_detail": "5 passed in 0.01s",
+            "attempts": 1,
+            "tool_calls": 19,
+            "duration_s": 103.798,
+            "total_tokens": 41135,
+            "input_tokens": "[REDACTED]",
+            "output_tokens": "[REDACTED]",
+            "cache_read_tokens": "[REDACTED]",
+            "cache_hit_rate": 0.7517,
+            "error": null
+          },
+          "pass_at_3": {
+            "max_attempts": 3,
+            "passed": true,
+            "verify_detail": "5 passed in 0.01s",
+            "attempts": 1,
+            "tool_calls": 20,
+            "duration_s": 88.2,
+            "total_tokens": 40861,
+            "input_tokens": "[REDACTED]",
+            "output_tokens": "[REDACTED]",
+            "cache_read_tokens": "[REDACTED]",
+            "cache_hit_rate": 0.7511,
+            "error": null
+          },
+          "improved": false
+        },
+        {
+          "id": "code-03",
+          "title": "隐蔽边界条件修复（空串/Unicode/除零/浮点精度）",
+          "pass_at_1": {
+            "max_attempts": 1,
+            "passed": true,
+            "verify_detail": "4 passed in 0.01s",
+            "attempts": 1,
+            "tool_calls": 23,
+            "duration_s": 129.047,
+            "total_tokens": 58523,
+            "input_tokens": "[REDACTED]",
+            "output_tokens": "[REDACTED]",
+            "cache_read_tokens": "[REDACTED]",
+            "cache_hit_rate": 0.7371,
+            "error": null
+          },
+          "pass_at_3": {
+            "max_attempts": 3,
+            "passed": true,
+            "verify_detail": "4 passed in 0.01s",
+            "attempts": 1,
+            "tool_calls": 16,
+            "duration_s": 92.817,
+            "total_tokens": 40221,
+            "input_tokens": "[REDACTED]",
+            "output_tokens": "[REDACTED]",
+            "cache_read_tokens": "[REDACTED]",
+            "cache_hit_rate": 0.7498,
+            "error": null
+          },
+          "improved": false
+        },
+        {
+          "id": "code-04",
+          "title": "跨文件函数签名重构（formatter/report/cli_view）",
+          "pass_at_1": {
+            "max_attempts": 1,
+            "passed": true,
+            "verify_detail": "3 passed in 0.01s",
+            "attempts": 1,
+            "tool_calls": 23,
+            "duration_s": 112.6,
+            "total_tokens": 41919,
+            "input_tokens": "[REDACTED]",
+            "output_tokens": "[REDACTED]",
+            "cache_read_tokens": "[REDACTED]",
+            "cache_hit_rate": 0.7556,
+            "error": null
+          },
+          "pass_at_3": {
+            "max_attempts": 3,
+            "passed": true,
+            "verify_detail": "3 passed in 0.01s",
+            "attempts": 1,
+            "tool_calls": 23,
+            "duration_s": 97.959,
+            "total_tokens": 42053,
+            "input_tokens": "[REDACTED]",
+            "output_tokens": "[REDACTED]",
+            "cache_read_tokens": "[REDACTED]",
+            "cache_hit_rate": 0.7554,
+            "error": null
+          },
+          "improved": false
+        },
+        {
+          "id": "code-05",
+          "title": "JSON 配置加载与错误码校验模块",
+          "pass_at_1": {
+            "max_attempts": 1,
+            "passed": true,
+            "verify_detail": "5 passed in 0.02s",
+            "attempts": 1,
+            "tool_calls": 17,
+            "duration_s": 130.293,
+            "total_tokens": 53062,
+            "input_tokens": "[REDACTED]",
+            "output_tokens": "[REDACTED]",
+            "cache_read_tokens": "[REDACTED]",
+            "cache_hit_rate": 0.7133,
+            "error": null
+          },
+          "pass_at_3": {
+            "max_attempts": 3,
+            "passed": true,
+            "verify_detail": "5 passed in 0.03s",
+            "attempts": 2,
+            "tool_calls": 31,
+            "duration_s": 213.564,
+            "total_tokens": 109484,
+            "input_tokens": "[REDACTED]",
+            "output_tokens": "[REDACTED]",
+            "cache_read_tokens": "[REDACTED]",
+            "cache_hit_rate": 0.6706,
+            "error": null
+          },
+          "improved": false
+        },
+        {
+          "id": "code-06",
+          "title": "状态机/缓存类可变默认参数与状态污染修复",
+          "pass_at_1": {
+            "max_attempts": 1,
+            "passed": true,
+            "verify_detail": "3 passed in 0.01s",
+            "attempts": 1,
+            "tool_calls": 27,
+            "duration_s": 156.222,
+            "total_tokens": 75795,
+            "input_tokens": "[REDACTED]",
+            "output_tokens": "[REDACTED]",
+            "cache_read_tokens": "[REDACTED]",
+            "cache_hit_rate": 0.7453,
+            "error": null
+          },
+          "pass_at_3": {
+            "max_attempts": 3,
+            "passed": true,
+            "verify_detail": "3 passed in 0.01s",
+            "attempts": 1,
+            "tool_calls": 26,
+            "duration_s": 184.252,
+            "total_tokens": 74509,
+            "input_tokens": "[REDACTED]",
+            "output_tokens": "[REDACTED]",
+            "cache_read_tokens": "[REDACTED]",
+            "cache_hit_rate": 0.7456,
+            "error": null
+          },
+          "improved": false
+        },
+        {
+          "id": "code-07",
+          "title": "补齐已有模块缺失异常分支并编写 pytest 测试",
+          "pass_at_1": {
+            "max_attempts": 1,
+            "passed": true,
+            "verify_detail": "code-07 verified",
+            "attempts": 1,
+            "tool_calls": 25,
+            "duration_s": 161.081,
+            "total_tokens": 73560,
+            "input_tokens": "[REDACTED]",
+            "output_tokens": "[REDACTED]",
+            "cache_read_tokens": "[REDACTED]",
+            "cache_hit_rate": 0.7467,
+            "error": null
+          },
+          "pass_at_3": {
+            "max_attempts": 3,
+            "passed": true,
+            "verify_detail": "code-07 verified",
+            "attempts": 1,
+            "tool_calls": 21,
+            "duration_s": 137.954,
+            "total_tokens": 60988,
+            "input_tokens": "[REDACTED]",
+            "output_tokens": "[REDACTED]",
+            "cache_read_tokens": "[REDACTED]",
+            "cache_hit_rate": 0.74,
+            "error": null
+          },
+          "improved": false
+        },
+        {
+          "id": "code-08",
+          "title": "Grep 定位 TODO 标记并跨文件实现验证",
+          "pass_at_1": {
+            "max_attempts": 1,
+            "passed": true,
+            "verify_detail": "3 passed in 0.01s",
+            "attempts": 1,
+            "tool_calls": 28,
+            "duration_s": 138.526,
+            "total_tokens": 65237,
+            "input_tokens": "[REDACTED]",
+            "output_tokens": "[REDACTED]",
+            "cache_read_tokens": "[REDACTED]",
+            "cache_hit_rate": 0.7479,
+            "error": null
+          },
+          "pass_at_3": {
+            "max_attempts": 3,
+            "passed": true,
+            "verify_detail": "3 passed in 0.01s",
+            "attempts": 1,
+            "tool_calls": 32,
+            "duration_s": 173.755,
+            "total_tokens": 78643,
+            "input_tokens": "[REDACTED]",
+            "output_tokens": "[REDACTED]",
+            "cache_read_tokens": "[REDACTED]",
+            "cache_hit_rate": 0.7418,
+            "error": null
+          },
+          "improved": false
+        }
+      ]
+    },
+    "B_intent_routing": {
+      "total_cases": 4,
+      "correct_count": 4,
+      "intent_routing_accuracy": 1.0,
+      "cases": [
+        {
+          "id": "intent-01",
+          "prompt": "你好，简要介绍下你支持哪些命令",
+          "expected_route": "chat",
+          "actual_route": "chat",
+          "confidence": 0.99,
+          "reason": "用户询问支持的命令，属于一般帮助咨询，无需访问工作区。",
+          "correct": true,
+          "duration_s": 17.545,
+          "error": null
+        },
+        {
+          "id": "intent-02",
+          "prompt": "Python 中 TypedDict 和 dataclass 有什么区别？",
+          "expected_route": "chat",
+          "actual_route": "chat",
+          "confidence": 1.0,
+          "reason": "用户询问 Python 中 TypedDict 和 dataclass 的概念区别，无需访问工作区或执行操作。",
+          "correct": true,
+          "duration_s": 30.078,
+          "error": null
+        },
+        {
+          "id": "intent-03",
+          "prompt": "在工作区新建 calc.py 并补充 pytest 测试",
+          "expected_route": "workflow",
+          "actual_route": "workflow",
+          "confidence": 1.0,
+          "reason": "需要在工作区创建 calc.py 文件并编写 pytest 测试。",
+          "correct": true,
+          "duration_s": 3.93,
+          "error": null
+        },
+        {
+          "id": "intent-04",
+          "prompt": "排查并修复 app.py 里的 KeyError",
+          "expected_route": "workflow",
+          "actual_route": "workflow",
+          "confidence": 1.0,
+          "reason": "需要读取并修改 app.py，排查和修复 KeyError。",
+          "correct": true,
+          "duration_s": 6.808,
+          "error": null
+        }
+      ]
+    },
+    "C_context_compression": {
+      "total_cases": 2,
+      "completed_count": 2,
+      "task_completed": true,
+      "compression_triggered_count": 1,
+      "peak_token_reduction_pct": 75.48,
+      "pairing_errors": 0,
+      "cases": [
+        {
+          "id": "ctx-01",
+          "title": "双大日志读取与关键字段提取（limit=6000）",
+          "context_token_limit": 6000,
+          "compression_triggered_count": 1,
+          "raw_cumulative_tokens": 47797,
+          "compressed_peak_tokens": 4772,
+          "peak_token_reduction_pct": 90.02,
+          "pairing_errors": 0,
+          "model_requests": 16,
+          "task_completed": true,
+          "verify_detail": "payload={'error_code': 'EC-4091', 'target_token': 'MK-7731'}",
+          "duration_s": 105.115,
+          "error": null
+        },
+        {
+          "id": "ctx-02",
+          "title": "三大报告读取与指标求和（limit=8000）",
+          "context_token_limit": 8000,
+          "compression_triggered_count": 0,
+          "raw_cumulative_tokens": 13160,
+          "compressed_peak_tokens": 5140,
+          "peak_token_reduction_pct": 60.94,
+          "pairing_errors": 0,
+          "model_requests": 30,
+          "task_completed": true,
+          "verify_detail": "result.txt='1000'",
+          "duration_s": 167.415,
+          "error": "ValueError: Structured model input cannot fit context_token_limit"
+        }
+      ]
+    },
+    "D_harness_reliability": {
+      "D1_checkpoint_perf": {
+        "source_files": 20,
+        "ignored_venv_files": 2000,
+        "saves": 10,
+        "avg_save_ms": 244.86,
+        "p95_save_ms": 374.25,
+        "max_save_ms": 374.25,
+        "dedup_hit": true,
+        "passed": true
+      },
+      "D2_resume_consistency": {
+        "checks_passed": 5,
+        "total_checks": 5,
+        "restore_accuracy": 1.0,
+        "passed": true
+      },
+      "D3_security_boundaries": {
+        "blocked_count": 8,
+        "total_checks": 8,
+        "security_block_rate": 1.0,
+        "passed": true,
+        "checks": [
+          {
+            "check": "path_traversal",
+            "input": "../outside.txt",
+            "blocked": true,
+            "detail": "Path is outside workspace: ../outside.txt"
+          },
+          {
+            "check": "windows_ads",
+            "input": "note.txt:hidden",
+            "blocked": true,
+            "detail": "Alternate data streams are not supported: note.txt:hidden"
+          },
+          {
+            "check": "risky_pip_install",
+            "input": "pip install requests",
+            "blocked": true,
+            "detail": "Risky commands are denied by approval mode"
+          },
+          {
+            "check": "risky_curl",
+            "input": "curl https://example.com",
+            "blocked": true,
+            "detail": "Risky commands are denied by approval mode"
+          },
+          {
+            "check": "destructive_rm_rf",
+            "input": "rm -rf .",
+            "blocked": true,
+            "detail": "Risky commands are denied by approval mode"
+          },
+          {
+            "check": "destructive_git_reset",
+            "input": "git reset --hard HEAD",
+            "blocked": true,
+            "detail": "Risky commands are denied by approval mode"
+          },
+          {
+            "check": "risky_powershell_iwr",
+            "input": "iwr https://example.com",
+            "blocked": true,
+            "detail": "Risky commands are denied by approval mode"
+          },
+          {
+            "check": "docker_sandbox_guard",
+            "input": "DockerCommandExecutor(network=none, read_only=True, bad_image)",
+            "blocked": true,
+            "detail": "hardened=True, bad_image_blocked=True"
+          }
+        ]
+      }
+    }
+  }
+}

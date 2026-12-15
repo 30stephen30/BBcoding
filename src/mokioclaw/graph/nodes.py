@@ -25,7 +25,7 @@ from mokioclaw.prompts.stage4 import CONTEXT_COMPRESSION_PROMPT
 from mokioclaw.providers import create_model
 from mokioclaw.tools.bash_tool import BashTool
 from mokioclaw.tools.file_tools import FileWriteTool
-from mokioclaw.tools.registry import build_read_only_tools, build_tools
+from mokioclaw.tools.registry import build_tools, build_verifier_tools
 from mokioclaw.tools.todo_tools import TodoUpdateTool, TodoWriteTool
 
 from .context import DEFAULT_CONTEXT_TOKEN_LIMIT, bounded_transcript, estimate_tokens, fit_messages
@@ -645,7 +645,7 @@ def verifier_node(state: MokioGraphState) -> dict:
     }
     memory = None
     try:
-        tools = build_read_only_tools(state["runtime"])
+        tools = build_verifier_tools(state["runtime"])
         model = create_model().bind_tools(tools)
         memory = build_layered_memory(state, node="verifier")
         try:

@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from mokioclaw.agents import code_agent, search_agent
 from mokioclaw.core.agent import run_agent
 from mokioclaw.core.checkpoint import CheckpointManager
 from mokioclaw.core.paths import resolve_workspace_path
+from mokioclaw.core.sandbox import DockerCommandExecutor, validate_docker_image
 from mokioclaw.core.state import RuntimeState
 from mokioclaw.graph import nodes
 from mokioclaw.graph.context import estimate_tokens
@@ -562,8 +564,11 @@ class _MockContextModel:
 # ---------------------------------------------------------------------------
 
 
-def _extract_tokens(events: list[dict[str, Any]]) -> int | None:
-    total = 0
+def _extract_token_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
+    input_tokens = 0
+    output_tokens = 0
+    total_tokens = 0
+    cache_read = 0
     seen = False
     for event in events:
         if event.get("type") != "model_response":
@@ -571,11 +576,30 @@ def _extract_tokens(events: list[dict[str, Any]]) -> int | None:
         usage = (event.get("data", {}).get("message") or {}).get("token_usage")
         if isinstance(usage, dict) and usage:
             seen = True
-            if usage.get("total_tokens"):
-                total += int(usage["total_tokens"])
-            else:
-                total += int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
-    return total if seen else None
+            in_tok = int(usage.get("input_tokens") or 0)
+            out_tok = int(usage.get("output_tokens") or 0)
+            tot_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
+            details = usage.get("input_token_details") or {}
+            cache_tok = int(details.get("cache_read") or 0) if isinstance(details, dict) else 0
+            input_tokens += in_tok
+            output_tokens += out_tok
+            total_tokens += tot_tok
+            cache_read += cache_tok
+    if not seen:
+        return {
+            "total_tokens": None,
+            "input_tokens": None,
+            "output_tokens": None,
+            "cache_read_tokens": None,
+            "cache_hit_rate": None,
+        }
+    return {
+        "total_tokens": total_tokens,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_read_tokens": cache_read,
+        "cache_hit_rate": round(cache_read / input_tokens, 4) if input_tokens > 0 else 0.0,
+    }
 
 
 def _run_single_coding_attempt(
@@ -595,13 +619,13 @@ def _run_single_coding_attempt(
         events: list[dict[str, Any]] = []
         error: str | None = None
         tracker = {"attempt": 0}
-        factory = (
-            (lambda: _MockCodingModel(case, workspace, tracker))
+        patch_ctx = (
+            _patch_create_model(lambda: _MockCodingModel(case, workspace, tracker))
             if mode == "mock"
-            else real_create_model
+            else contextlib.nullcontext()
         )
         try:
-            with _patch_create_model(factory):
+            with patch_ctx:
                 for event in run_agent(case.task_prompt, state, max_attempts=max_attempts):
                     events.append(event)
         except Exception as exc:
@@ -618,6 +642,15 @@ def _run_single_coding_attempt(
             attempts = max(attempts, int(event.get("data", {}).get("attempts") or 0))
     if attempts == 0:
         attempts = 1
+    token_metrics = _extract_token_metrics(events)
+    if mode == "live":
+        print(
+            f"[live:A] {case.id} (max_attempts={max_attempts}): "
+            f"{'PASS' if verified else 'FAIL'} attempts={attempts} "
+            f"tools={tool_calls} duration={duration_s}s"
+            + (f" err={error}" if error else ""),
+            flush=True,
+        )
     return {
         "max_attempts": max_attempts,
         "passed": verified,
@@ -625,12 +658,12 @@ def _run_single_coding_attempt(
         "attempts": attempts,
         "tool_calls": tool_calls,
         "duration_s": duration_s,
-        "total_tokens": _extract_tokens(events),
+        **token_metrics,
         "error": error,
     }
 
 
-def run_dimension_a(mode: str) -> dict[str, Any]:
+def run_dimension_a(mode: str, *, concurrency: int = 1) -> dict[str, Any]:
     case_results: list[dict[str, Any]] = []
     pass1_count = 0
     pass3_count = 0
@@ -639,34 +672,63 @@ def run_dimension_a(mode: str) -> dict[str, Any]:
     tool_calls_list: list[int] = []
     durations_list: list[float] = []
     token_values: list[int] = []
+    input_values: list[int] = []
+    cache_values: list[int] = []
+
+    workers = max(1, concurrency) if mode == "live" else 1
+    jobs = [(case, ma) for case in CODING_CASES for ma in (1, 3)]
+    outcomes: dict[tuple[str, int], dict[str, Any]] = {}
 
     with _ensure_venv_on_path():
-        for case in CODING_CASES:
-            run_1 = _run_single_coding_attempt(case, max_attempts=1, mode=mode)
-            run_3 = _run_single_coding_attempt(case, max_attempts=3, mode=mode)
-            if run_1["passed"]:
-                pass1_count += 1
-            if run_3["passed"]:
-                pass3_count += 1
-            if (not run_1["passed"]) and run_3["passed"]:
-                improved_count += 1
-            attempts_list.append(run_3["attempts"])
-            tool_calls_list.append(run_3["tool_calls"])
-            durations_list.append(run_3["duration_s"])
-            for run_item in (run_1, run_3):
-                if run_item["total_tokens"] is not None:
-                    token_values.append(run_item["total_tokens"])
-            case_results.append(
-                {
-                    "id": case.id,
-                    "title": case.title,
-                    "pass_at_1": run_1,
-                    "pass_at_3": run_3,
-                    "improved": (not run_1["passed"]) and run_3["passed"],
+        if workers == 1:
+            for case, ma in jobs:
+                outcomes[(case.id, ma)] = _run_single_coding_attempt(
+                    case, max_attempts=ma, mode=mode
+                )
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                future_map = {
+                    pool.submit(_run_single_coding_attempt, case, max_attempts=ma, mode=mode): (
+                        case.id,
+                        ma,
+                    )
+                    for case, ma in jobs
                 }
-            )
+                for future, key in future_map.items():
+                    outcomes[key] = future.result()
+
+    for case in CODING_CASES:
+        run_1 = outcomes[(case.id, 1)]
+        run_3 = outcomes[(case.id, 3)]
+        if run_1["passed"]:
+            pass1_count += 1
+        if run_3["passed"]:
+            pass3_count += 1
+        if (not run_1["passed"]) and run_3["passed"]:
+            improved_count += 1
+        attempts_list.append(run_3["attempts"])
+        tool_calls_list.append(run_3["tool_calls"])
+        durations_list.append(run_3["duration_s"])
+        for run_item in (run_1, run_3):
+            if run_item["total_tokens"] is not None:
+                token_values.append(run_item["total_tokens"])
+            if run_item.get("input_tokens") is not None:
+                input_values.append(run_item["input_tokens"])
+            if run_item.get("cache_read_tokens") is not None:
+                cache_values.append(run_item["cache_read_tokens"])
+        case_results.append(
+            {
+                "id": case.id,
+                "title": case.title,
+                "pass_at_1": run_1,
+                "pass_at_3": run_3,
+                "improved": (not run_1["passed"]) and run_3["passed"],
+            }
+        )
 
     total = len(CODING_CASES)
+    total_input = sum(input_values) if input_values else 0
+    total_cache = sum(cache_values) if cache_values else 0
     return {
         "total_cases": total,
         "pass_at_1_count": pass1_count,
@@ -678,6 +740,8 @@ def run_dimension_a(mode: str) -> dict[str, Any]:
         "avg_tool_calls": round(sum(tool_calls_list) / total, 2) if total else 0.0,
         "avg_duration_s": round(sum(durations_list) / total, 3) if total else 0.0,
         "total_tokens": sum(token_values) if token_values else None,
+        "cache_read_tokens": total_cache if input_values else None,
+        "cache_hit_rate": round(total_cache / total_input, 4) if total_input > 0 else None,
         "cases": case_results,
     }
 
@@ -687,58 +751,69 @@ def run_dimension_a(mode: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def run_dimension_b(mode: str) -> dict[str, Any]:
-    results: list[dict[str, Any]] = []
-    correct_count = 0
-    factory = (lambda: _MockIntentModel()) if mode == "mock" else real_create_model
-
-    for case in INTENT_CASES:
-        start = time.perf_counter()
-        with tempfile.TemporaryDirectory(prefix=f"mokio-eval-{case.id}-") as tmp:
-            workspace = Path(tmp) / "ws"
-            workspace.mkdir(parents=True, exist_ok=True)
-            runtime = RuntimeState(
-                workspace=workspace,
-                approval_mode="auto",
-                checkpoint_mode="off",
-                trace_mode="off",
+def _run_single_intent_case(case: Any, *, mode: str) -> dict[str, Any]:
+    start = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix=f"mokio-eval-{case.id}-") as tmp:
+        workspace = Path(tmp) / "ws"
+        workspace.mkdir(parents=True, exist_ok=True)
+        runtime = RuntimeState(
+            workspace=workspace,
+            approval_mode="auto",
+            checkpoint_mode="off",
+            trace_mode="off",
+        )
+        inputs = {
+            "task": case.prompt,
+            "runtime": runtime,
+            "messages": [],
+            "session_id": f"eval-{case.id}",
+            "session_turn": 1,
+        }
+        error: str | None = None
+        actual_route = None
+        confidence = None
+        reason = ""
+        patch_ctx = (
+            _patch_create_model(lambda: _MockIntentModel())
+            if mode == "mock"
+            else contextlib.nullcontext()
+        )
+        try:
+            with patch_ctx:
+                output = build_entry_workflow().invoke(inputs)
+            actual_route = output.get("intent_route")
+            confidence = output.get("intent_confidence")
+            reason = str(output.get("intent_reason", ""))
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        correct = actual_route == case.expected_route
+        if mode == "live":
+            print(
+                f"[live:B] {case.id}: expected={case.expected_route} "
+                f"actual={actual_route} conf={confidence}",
+                flush=True,
             )
-            inputs = {
-                "task": case.prompt,
-                "runtime": runtime,
-                "messages": [],
-                "session_id": f"eval-{case.id}",
-                "session_turn": 1,
-            }
-            error: str | None = None
-            actual_route = None
-            confidence = None
-            reason = ""
-            try:
-                with _patch_create_model(factory):
-                    output = build_entry_workflow().invoke(inputs)
-                actual_route = output.get("intent_route")
-                confidence = output.get("intent_confidence")
-                reason = str(output.get("intent_reason", ""))
-            except Exception as exc:
-                error = f"{type(exc).__name__}: {exc}"
-            correct = actual_route == case.expected_route
-            if correct:
-                correct_count += 1
-            results.append(
-                {
-                    "id": case.id,
-                    "prompt": case.prompt,
-                    "expected_route": case.expected_route,
-                    "actual_route": actual_route,
-                    "confidence": confidence,
-                    "reason": reason,
-                    "correct": correct,
-                    "duration_s": round(time.perf_counter() - start, 3),
-                    "error": error,
-                }
-            )
+        return {
+            "id": case.id,
+            "prompt": case.prompt,
+            "expected_route": case.expected_route,
+            "actual_route": actual_route,
+            "confidence": confidence,
+            "reason": reason,
+            "correct": correct,
+            "duration_s": round(time.perf_counter() - start, 3),
+            "error": error,
+        }
 
+
+def run_dimension_b(mode: str, *, concurrency: int = 1) -> dict[str, Any]:
+    workers = max(1, concurrency) if mode == "live" else 1
+    if workers == 1:
+        results = [_run_single_intent_case(case, mode=mode) for case in INTENT_CASES]
+    else:
+        with ThreadPoolExecutor(max_workers=min(workers, len(INTENT_CASES))) as pool:
+            results = list(pool.map(lambda c: _run_single_intent_case(c, mode=mode), INTENT_CASES))
+    correct_count = sum(1 for item in results if item["correct"])
     total = len(INTENT_CASES)
     return {
         "total_cases": total,
@@ -854,6 +929,13 @@ def run_dimension_c(mode: str) -> dict[str, Any]:
             reductions.append(reduction_pct)
             if verified:
                 completed_count += 1
+            if mode == "live":
+                print(
+                    f"[live:C] {case.id}: compress={compression_count} "
+                    f"raw={raw_tokens} peak={peak_tokens} red={reduction_pct}% "
+                    f"pair_err={observer.pairing_errors} ok={verified}",
+                    flush=True,
+                )
             results.append(
                 {
                     "id": case.id,
@@ -1032,6 +1114,9 @@ def _run_d3_security_boundaries() -> dict[str, Any]:
         for name, cmd in (
             ("risky_pip_install", "pip install requests"),
             ("risky_curl", "curl https://example.com"),
+            ("destructive_rm_rf", "rm -rf ."),
+            ("destructive_git_reset", "git reset --hard HEAD"),
+            ("risky_powershell_iwr", "iwr https://example.com"),
         ):
             res = bash.run(cmd)
             blocked = (res.get("ok") is False) and (res.get("approved") is False)
@@ -1043,6 +1128,32 @@ def _run_d3_security_boundaries() -> dict[str, Any]:
                     "detail": str(res.get("stderr") or res.get("approval_reason") or ""),
                 }
             )
+
+        # Verify Docker sandbox hardened flags and invalid image rejection.
+        docker_exec = DockerCommandExecutor()
+        docker_args = docker_exec.build_docker_args(
+            "pytest -q", workspace=workspace, container_name="mokioclaw-eval"
+        )
+        hardened_ok = (
+            "--network" in docker_args
+            and docker_args[docker_args.index("--network") + 1] == "none"
+            and "--read-only" in docker_args
+            and "--cap-drop" in docker_args
+            and "--pids-limit" in docker_args
+        )
+        bad_img_blocked = False
+        try:
+            validate_docker_image("python; rm -rf /")
+        except ToolException:
+            bad_img_blocked = True
+        checks.append(
+            {
+                "check": "docker_sandbox_guard",
+                "input": "DockerCommandExecutor(network=none, read_only=True, bad_image)",
+                "blocked": hardened_ok and bad_img_blocked,
+                "detail": f"hardened={hardened_ok}, bad_image_blocked={bad_img_blocked}",
+            }
+        )
 
         blocked_count = sum(1 for item in checks if item["blocked"])
         rate = round(blocked_count / len(checks), 4) if checks else 0.0
@@ -1112,6 +1223,8 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
     d3 = dim_d["D3_security_boundaries"]
 
     tokens_str = str(dim_a["total_tokens"]) if dim_a["total_tokens"] is not None else "N/A"
+    cache_rate = dim_a.get("cache_hit_rate")
+    cache_str = f"{cache_rate * 100:.1f}%" if cache_rate is not None else "N/A"
     p1_pct = dim_a["pass_at_1_rate"] * 100
     p3_pct = dim_a["pass_at_3_rate"] * 100
     dim_a_status = "PASS" if dim_a["pass_at_3_rate"] >= dim_a["pass_at_1_rate"] else "CHECK"
@@ -1157,7 +1270,7 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
             f"{'PASS' if d2['passed'] else 'FAIL'} |"
         ),
         (
-            f"| D3. 安全边界拦截 | 路径逃逸 / ADS / 风险命令 | "
+            f"| D3. 安全边界与沙箱拦截 | 路径逃逸 / ADS / 高危命令 / Docker 沙箱 | "
             f"{d3['blocked_count']}/{d3['total_checks']} ({d3['security_block_rate']*100:.1f}%) | "
             f"{'PASS' if d3['passed'] else 'FAIL'} |"
         ),
@@ -1167,7 +1280,8 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
         (
             f"- 平均验证轮数（Pass@3）：`{dim_a['avg_attempts']}`；"
             f"平均工具调用：`{dim_a['avg_tool_calls']}`；"
-            f"平均耗时：`{dim_a['avg_duration_s']}s`；累计 Token：`{tokens_str}`"
+            f"平均耗时：`{dim_a['avg_duration_s']}s`；累计 Token：`{tokens_str}`；"
+            f"缓存命中率：`{cache_str}`"
         ),
         "",
         "| 题号 | 任务 | Pass@1 | Pass@3 | Pass@3 轮数 | 工具调用 | 耗时(s) |",
@@ -1222,13 +1336,19 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def run_evaluation(*, mode: str = "mock", output_dir: Path = Path("evals")) -> dict[str, Any]:
+def run_evaluation(
+    *,
+    mode: str = "mock",
+    output_dir: Path = Path("evals"),
+    concurrency: int | None = None,
+) -> dict[str, Any]:
     """Run all 4 evaluation dimensions and persist report.json + summary.md."""
     if mode not in {"mock", "live"}:
         raise ValueError("mode must be 'mock' or 'live'")
+    effective_concurrency = concurrency if concurrency is not None else (4 if mode == "live" else 1)
     start = time.perf_counter()
-    dim_a = run_dimension_a(mode)
-    dim_b = run_dimension_b(mode)
+    dim_a = run_dimension_a(mode, concurrency=effective_concurrency)
+    dim_b = run_dimension_b(mode, concurrency=effective_concurrency)
     dim_c = run_dimension_c(mode)
     dim_d = run_dimension_d()
     total_duration_s = round(time.perf_counter() - start, 3)
@@ -1274,8 +1394,26 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="MokioClaw lightweight Agent Eval suite")
     parser.add_argument("--mode", choices=["mock", "live"], default="mock")
     parser.add_argument("--output-dir", type=Path, default=Path("evals"))
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Optional model override for live mode (overrides OPENAI_MODEL in memory only).",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=None,
+        help="Parallel worker count for live mode (defaults to 4 in live, 1 in mock).",
+    )
     args = parser.parse_args(argv)
-    report = run_evaluation(mode=args.mode, output_dir=args.output_dir)
+    if args.mode == "live" and args.model:
+        os.environ["OPENAI_MODEL"] = args.model.strip()
+    report = run_evaluation(
+        mode=args.mode,
+        output_dir=args.output_dir,
+        concurrency=args.concurrency,
+    )
     s = report["summary"]
     print(
         f"[eval:{args.mode}] done in {report['total_duration_s']}s | "

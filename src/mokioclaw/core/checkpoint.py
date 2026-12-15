@@ -95,7 +95,13 @@ def workspace_manifest(workspace: Path) -> list[dict]:
     return sorted(manifest, key=lambda item: item["path"])
 
 
-def _git(workspace: Path, root: Path, *args: str, data: bytes | None = None) -> bytes:
+def _git(
+    workspace: Path,
+    root: Path,
+    *args: str,
+    data: bytes | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> bytes:
     executable = shutil.which("git")
     if executable is None:
         raise RuntimeError("Git is required for checkpoint workspace snapshots")
@@ -105,6 +111,8 @@ def _git(workspace: Path, root: Path, *args: str, data: bytes | None = None) -> 
         GIT_COMMITTER_NAME="MokioClaw", GIT_COMMITTER_EMAIL="checkpoint@mokioclaw.local",
         GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
     )
+    if extra_env:
+        environment.update(extra_env)
     command = [executable, "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"]
     if args[0] == "init":
         command.extend([*args, str(root / "snapshot.git")])
@@ -121,9 +129,9 @@ def _git(workspace: Path, root: Path, *args: str, data: bytes | None = None) -> 
     return result.stdout
 
 
-def _store_git_blob(root: Path, content: bytes) -> bytes:
-    """Write a standard SHA-1 loose Git blob directly to avoid N subprocess spawns."""
-    header = f"blob {len(content)}\0".encode("ascii")
+def _store_git_object(root: Path, kind: str, content: bytes) -> bytes:
+    """Write a standard SHA-1 loose Git object directly to avoid N subprocess spawns."""
+    header = f"{kind} {len(content)}\0".encode("ascii")
     raw = header + content
     object_id = hashlib.sha1(raw).hexdigest()
     obj_path = root / "snapshot.git" / "objects" / object_id[:2] / object_id[2:]
@@ -135,11 +143,14 @@ def _store_git_blob(root: Path, content: bytes) -> bytes:
     return object_id.encode("ascii")
 
 
+def _store_git_blob(root: Path, content: bytes) -> bytes:
+    return _store_git_object(root, "blob", content)
+
+
 def snapshot_workspace_git(workspace: Path, root: Path, manifest: list[dict]) -> str:
     """Commit a separate snapshot without touching the project's index or HEAD."""
     if not (root / "snapshot.git" / "HEAD").exists():
         _git(workspace, root, "init", "--bare")
-    _git(workspace, root, "read-tree", "--empty")
     index = bytearray()
     for item in manifest:
         path = workspace / item["path"]
@@ -149,9 +160,26 @@ def snapshot_workspace_git(workspace: Path, root: Path, manifest: list[dict]) ->
         object_id = _store_git_blob(root, content)
         mode = b"100755" if os.name != "nt" and path.stat().st_mode & 0o111 else b"100644"
         index.extend(mode + b" " + object_id + b"\t" + item["path"].encode("utf-8") + b"\0")
-    if index:
-        _git(workspace, root, "update-index", "-z", "--index-info", data=bytes(index))
-    tree = _git(workspace, root, "write-tree").decode().strip()
+    tmp_index = root / "snapshot.git" / f"index.tmp-{os.getpid()}"
+    tmp_index.unlink(missing_ok=True)
+    idx_env = {"GIT_INDEX_FILE": str(tmp_index)}
+    try:
+        if index:
+            _git(
+                workspace,
+                root,
+                "update-index",
+                "-z",
+                "--index-info",
+                data=bytes(index),
+                extra_env=idx_env,
+            )
+            tree = _git(workspace, root, "write-tree", extra_env=idx_env).decode().strip()
+        else:
+            # Standard SHA-1 hash of Git's canonical empty tree.
+            tree = _store_git_object(root, "tree", b"").decode("ascii")
+    finally:
+        tmp_index.unlink(missing_ok=True)
     reference = root / "snapshot.git" / "refs" / "heads" / "checkpoints"
     parent = reference.read_text(encoding="ascii").strip() if reference.exists() else None
     if parent and _git(workspace, root, "rev-parse", f"{parent}^{{tree}}").decode().strip() == tree:
@@ -160,7 +188,10 @@ def snapshot_workspace_git(workspace: Path, root: Path, manifest: list[dict]) ->
     if parent:
         args.extend(["-p", parent])
     commit = _git(workspace, root, *args, data=b"MokioClaw workspace checkpoint\n").decode().strip()
-    _git(workspace, root, "update-ref", "refs/heads/checkpoints", commit)
+    reference.parent.mkdir(parents=True, exist_ok=True)
+    tmp_ref = reference.with_suffix(f".tmp-{os.getpid()}")
+    tmp_ref.write_text(commit + "\n", encoding="ascii")
+    tmp_ref.replace(reference)
     return commit
 
 
@@ -244,7 +275,9 @@ class CheckpointManager:
             return None
         self._validate_root()
         self.root.mkdir(parents=True, exist_ok=True)
-        serialized = _json_value({key: value for key, value in state.items() if key != "runtime"})
+        serialized = _json_value(
+            {key: value for key, value in state.items() if key not in {"runtime", "mcp_tools"}}
+        )
         if self.mode == "strict":
             if event is not None:
                 with (self.root / "events.jsonl").open("a", encoding="utf-8") as stream:

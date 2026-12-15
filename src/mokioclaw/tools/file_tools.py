@@ -11,14 +11,25 @@ from mokioclaw.core.state import RuntimeState
 class FileReadTool:
     state: RuntimeState
 
-    def run(self, file_path: str, offset: int = 0, limit: int = 2000) -> str:
+    def run(
+        self,
+        file_path: str,
+        offset: int = 0,
+        limit: int = 2000,
+        line_numbers: bool = False,
+    ) -> str:
         """Read UTF-8 text inside workspace; offset is zero-based, limit counts lines."""
         path = require_file(self.state, file_path)
         if offset < 0 or limit < 1:
             raise ToolException("offset must be >= 0 and limit must be >= 1")
         try:
             with path.open("r", encoding="utf-8", newline="") as handle:
-                return "".join(islice(handle, offset, offset + limit))
+                lines = list(islice(handle, offset, offset + limit))
+                if not line_numbers:
+                    return "".join(lines)
+                return "".join(
+                    f"{offset + idx + 1}| {line}" for idx, line in enumerate(lines)
+                )
         except (OSError, UnicodeError) as exc:
             raise ToolException(f"Cannot read {file_path}: {exc}") from exc
 

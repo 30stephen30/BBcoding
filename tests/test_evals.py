@@ -46,6 +46,7 @@ def test_mock_eval_end_to_end_outputs_and_metrics(tmp_path):
     assert dim_d["D1_checkpoint_perf"]["avg_save_ms"] < 500.0
     assert dim_d["D1_checkpoint_perf"]["dedup_hit"] is True
     assert dim_d["D2_resume_consistency"]["restore_accuracy"] == 1.0
+    assert dim_d["D3_security_boundaries"]["total_checks"] == 8
     assert dim_d["D3_security_boundaries"]["security_block_rate"] == 1.0
 
     summary_md = summary_path.read_text(encoding="utf-8")

@@ -79,6 +79,7 @@ def test_context_and_memory_extension_point(agent_state, monkeypatch):
         "FileWriteTool",
         "FileEditTool",
         "GrepTool",
+        "GlobTool",
         "BashTool",
         "TodoUpdateTool",
         "NotepadReadTool",

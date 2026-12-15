@@ -117,13 +117,21 @@ class MokioClawTuiApp(App[None]):
         Binding("q", "quit", "退出"),
     ]
 
-    def __init__(self, *, session_workspace: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        session_workspace: str | Path | None = None,
+        sandbox_mode: str = "local",
+        mcp_config: str | Path | None = None,
+    ) -> None:
         super().__init__()
         self.session_workspace = (
             Path(session_workspace).expanduser().resolve()
             if session_workspace is not None
             else Path.cwd() / "workspace"
         )
+        self.sandbox_mode = sandbox_mode
+        self.mcp_config = Path(mcp_config).expanduser().resolve() if mcp_config else None
         self.session_id = ""
         self._tool_names: dict[str, str] = {}
         self._turn_running = False
@@ -189,11 +197,17 @@ class MokioClawTuiApp(App[None]):
     def run_turn(self, task: str) -> None:
         """Run one session turn on a background thread; bridge events via messages."""
         try:
+            extra_kwargs: dict = {}
+            if self.sandbox_mode != "local":
+                extra_kwargs["sandbox_mode"] = self.sandbox_mode
+            if self.mcp_config is not None:
+                extra_kwargs["mcp_config"] = self.mcp_config
             for envelope in agent_core.stream_session_events(
                 task,
                 session_workspace=self.session_workspace,
                 approval_handler=self._approve,
                 approval_mode="inline",
+                **extra_kwargs,
             ):
                 self.post_message(AgentEventMessage(envelope))
         except Exception as exc:
@@ -365,8 +379,20 @@ def run(argv: list[str] | None = None) -> None:
         "--workspace", type=Path, default=None, metavar="DIR",
         help="工作区目录（session/checkpoint/产物都放在这里；默认 ./workspace）",
     )
+    parser.add_argument(
+        "--sandbox-mode", choices=["local", "docker"], default="local",
+        help="命令执行沙箱模式（local 或 docker）",
+    )
+    parser.add_argument(
+        "--mcp-config", type=Path, default=None, metavar="FILE",
+        help="MCP 服务器配置文件路径（默认尝试 <workspace>/.mokioclaw/mcp.json）",
+    )
     args = parser.parse_args(argv)
-    MokioClawTuiApp(session_workspace=args.workspace).run()
+    MokioClawTuiApp(
+        session_workspace=args.workspace,
+        sandbox_mode=args.sandbox_mode,
+        mcp_config=args.mcp_config,
+    ).run()
 
 
 if __name__ == "__main__":

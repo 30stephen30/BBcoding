@@ -14,6 +14,7 @@ from mokioclaw.graph.memory import build_layered_memory, format_input_with_memor
 from mokioclaw.graph.state import LayeredMemory
 from mokioclaw.providers import create_model
 from mokioclaw.tools.file_tools import FileWriteTool
+from mokioclaw.tools.glob_tool import GlobTool
 from mokioclaw.tools.notepad_tools import NotepadAppendTool, NotepadReadTool
 from mokioclaw.tools.registry import build_tools
 from mokioclaw.tools.todo_tools import TodoStatus, TodoUpdateTool
@@ -30,8 +31,9 @@ Rules:
 - Before starting a todo, call TodoUpdateTool with status "in_progress".
 - After finishing that todo, call TodoUpdateTool with status "completed".
 - If a todo is impossible, call TodoUpdateTool with status "blocked" and explain.
+- Use GlobTool to discover project structure instead of listing files with BashTool.
 - Use FileWriteTool for new files.
-- Use FileReadTool before editing existing files.
+- Use FileReadTool (optionally with line_numbers=True) before editing existing files.
 - Use FileEditTool for focused edits.
 - Use BashTool for non-interactive checks.
 - Use NotepadAppendTool to record durable findings, decisions, important files,
@@ -103,11 +105,12 @@ def run_code_agent(
             handle_validation_error="Invalid tool arguments. Check the tool schema and retry.",
         )
         for name, function in [
+            ("GlobTool", GlobTool(runtime).run),
             ("TodoUpdateTool", update_todo),
             ("NotepadAppendTool", NotepadAppendTool(runtime).run),
             ("NotepadReadTool", NotepadReadTool(runtime).run),
         ]
-    ]
+    ] + list(state.get("mcp_tools") or [])
     tools_by_name = {tool.name: tool for tool in tools}
     agent = create_model().bind_tools(tools)
     memory = build_memory_snapshot(state)

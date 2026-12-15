@@ -80,8 +80,27 @@ def build_timeline_markdown(payload: dict) -> str:
         f"Node visits: {json.dumps(payload['node_visits'], ensure_ascii=False)}",
         f"Tool calls: {payload['tool_calls']} (failed: {payload['failed_tool_calls']})",
         f"Approvals: {payload['approval_count']}; checkpoints: {payload['checkpoint_count']}; "
-        f"handoffs: {payload['handoff_count']}", "", "## Events", "",
+        f"handoffs: {payload['handoff_count']}",
     ]
+    total_tokens = payload.get("token_usage_total") or {}
+    if total_tokens.get("calls"):
+        lines.extend([
+            "", "## Token Usage", "",
+            "| Node | Calls | Input | Output | Cache Read | Cache Hit Rate |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ])
+        for node_name, stats in (payload.get("token_usage_by_node") or {}).items():
+            rate = f"{stats['cache_hit_rate'] * 100:.1f}%"
+            lines.append(
+                f"| `{node_name}` | {stats['calls']} | {stats['input_tokens']} | "
+                f"{stats['output_tokens']} | {stats['cache_read']} | {rate} |"
+            )
+        total_rate = f"{total_tokens['cache_hit_rate'] * 100:.1f}%"
+        lines.append(
+            f"| **Total** | {total_tokens['calls']} | {total_tokens['input_tokens']} | "
+            f"{total_tokens['output_tokens']} | {total_tokens['cache_read']} | {total_rate} |"
+        )
+    lines.extend(["", "## Events", ""])
     groups = [payload["timeline_head"], payload["timeline_tail"]]
     for index, entries in enumerate(groups):
         if index and payload["timeline_omitted"]:
@@ -110,6 +129,7 @@ class TraceRecorder:
         self.approval_count = 0
         self.checkpoint_count = 0
         self.handoff_count = 0
+        self.token_usage_by_node: dict[str, dict[str, Any]] = {}
         self.started_at: str | None = None
         self._started_clock = 0.0
         self._head: list[dict] = []
@@ -166,7 +186,11 @@ class TraceRecorder:
         self._record({
             "type": "run_start", "node": "workflow",
             "data": {"task": self.task, "workspace": str(self.workspace),
-                     "inputs": {key: value for key, value in inputs.items() if key != "runtime"},
+                     "inputs": {
+                         key: value
+                         for key, value in inputs.items()
+                         if key not in {"runtime", "mcp_tools"}
+                     },
                      "resumed": resumed, "resume_event": resume_event},
         })
 
@@ -203,10 +227,58 @@ class TraceRecorder:
                 self.failed_tool_calls += 1
             if isinstance(result, dict) and result.get("requires_approval"):
                 self.approval_count += 1
+        elif event_type == "model_response":
+            self._accumulate_tokens(
+                str(event.get("node") or "workflow"),
+                data.get("message") if isinstance(data, dict) else None,
+            )
         elif event_type == "handoff":
             self.handoff_count += 1
         elif event_type == "checkpoint_saved":
             self.checkpoint_count += 1
+
+    def _accumulate_tokens(self, node: str, message: Any) -> None:
+        usage = None
+        if isinstance(message, AIMessage):
+            usage = message.usage_metadata
+        elif isinstance(message, dict):
+            usage = message.get("token_usage") or message.get("usage_metadata")
+        entry = self.token_usage_by_node.setdefault(
+            node,
+            {
+                "calls": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read": 0,
+                "cache_creation": 0,
+                "cache_hit_rate": 0.0,
+            },
+        )
+        entry["calls"] += 1
+        if isinstance(usage, dict):
+            entry["input_tokens"] += int(usage.get("input_tokens") or 0)
+            entry["output_tokens"] += int(usage.get("output_tokens") or 0)
+            details = usage.get("input_token_details") or {}
+            if isinstance(details, dict):
+                entry["cache_read"] += int(details.get("cache_read") or 0)
+                entry["cache_creation"] += int(details.get("cache_creation") or 0)
+        denom = entry["input_tokens"]
+        entry["cache_hit_rate"] = round(entry["cache_read"] / denom, 4) if denom > 0 else 0.0
+
+    def _token_usage_total(self) -> dict[str, Any]:
+        calls = sum(item["calls"] for item in self.token_usage_by_node.values())
+        input_tokens = sum(item["input_tokens"] for item in self.token_usage_by_node.values())
+        output_tokens = sum(item["output_tokens"] for item in self.token_usage_by_node.values())
+        cache_read = sum(item["cache_read"] for item in self.token_usage_by_node.values())
+        cache_creation = sum(item["cache_creation"] for item in self.token_usage_by_node.values())
+        return {
+            "calls": calls,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cache_read": cache_read,
+            "cache_creation": cache_creation,
+            "cache_hit_rate": round(cache_read / input_tokens, 4) if input_tokens > 0 else 0.0,
+        }
 
     def record_graph_update(self, event):
         if not self.enabled:
@@ -228,7 +300,9 @@ class TraceRecorder:
         self._record({
             "type": "run_end", "node": latest_node or "workflow",
             "data": {"status": status, "final_state": {
-                key: value for key, value in final_state.items() if key != "runtime"
+                key: value
+                for key, value in final_state.items()
+                if key not in {"runtime", "mcp_tools"}
             }},
         })
         payload = _serialize({
@@ -239,6 +313,10 @@ class TraceRecorder:
             "tool_calls": self.tool_calls, "failed_tool_calls": self.failed_tool_calls,
             "approval_count": self.approval_count, "checkpoint_count": self.checkpoint_count,
             "handoff_count": self.handoff_count, "event_count": self._event_count,
+            "token_usage_by_node": {
+                node: dict(stats) for node, stats in self.token_usage_by_node.items()
+            },
+            "token_usage_total": self._token_usage_total(),
             "timeline_head": list(self._head), "timeline_tail": list(self._tail),
             "timeline_omitted": max(0, self._event_count - len(self._head) - len(self._tail)),
         })

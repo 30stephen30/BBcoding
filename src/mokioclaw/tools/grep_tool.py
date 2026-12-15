@@ -9,6 +9,22 @@ from langchain_core.tools import ToolException
 from mokioclaw.core.paths import require_file, resolve_workspace_path
 from mokioclaw.core.state import RuntimeState
 
+_IGNORED_GREP_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".idea",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        ".cache",
+        ".mokioclaw",
+    }
+)
+
 
 def _matches_glob(relative: Path, pattern: str) -> bool:
     pattern = pattern.replace("\\", "/")
@@ -75,6 +91,8 @@ class GrepTool:
         for current, directories, files in os.walk(root, followlinks=False):
             safe_directories = []
             for name in sorted(directories):
+                if name.lower() in _IGNORED_GREP_DIRS:
+                    continue
                 candidate = Path(current) / name
                 try:
                     resolve_workspace_path(self.state, candidate)

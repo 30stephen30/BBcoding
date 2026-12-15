@@ -195,7 +195,12 @@ def test_verifier_uses_read_only_inspection_and_marks_completed(graph_state, mon
         [call("FileReadTool", {"file_path": "hello.txt"}), AIMessage(content=json.dumps(report()))],
     )
     result = nodes.verifier_node(graph_state)
-    assert {tool.name for tool in model.tools} == {"FileReadTool", "GrepTool"}
+    assert {tool.name for tool in model.tools} == {
+        "FileReadTool",
+        "GrepTool",
+        "GlobTool",
+        "NotepadReadTool",
+    }
     assert model.histories[1][-1].content == "hello"
     context = json.loads(model.histories[0][1].content)
     assert context["last_actor_summary"] == "Created greeting"

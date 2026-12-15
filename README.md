@@ -1,7 +1,30 @@
 # MokioClaw
 
-使用 Typer、LangChain 与 LangGraph 的 Python CLI 编程助手，采用 `src` 项目布局。
-需要 Python 3.11+。默认使用 DeepSeek，也可切换为智谱 GLM 或 OpenAI。
+使用 Typer、Textual、LangChain 与 LangGraph 的工作区级 Python Coding Agent，采用 `src` 项目布局。
+需要 Python 3.11+。默认使用 DeepSeek，也可切换为智谱 GLM 或 OpenAI 兼容接口（含本地代理），支持 **MCP (Model Context Protocol)** 工具扩展与 **Local / Docker** 可插拔命令沙箱。
+
+## 系统架构
+
+```mermaid
+flowchart TB
+    Entry["入口层：CLI (mokioclaw) / TUI (mokioclaw-tui) / Python API"]
+    Router["意图路由图 (build_entry_workflow)\nintent_router -> chat_responder | 主工作流"]
+    Plan["Planner (TodoWriteTool / CallSearchAgentTool / CallCodeAgentTool)"]
+    Code["codeAgent\nFile/Grep/Glob/Bash + Todo/Notepad + MCP Tools"]
+    Search["searchAgent\nWebSearchTool (Tavily)"]
+    Monitor["context_monitor -> context_compressor\n三层记忆外置 + 预算裁剪与结构化压缩"]
+    Verify["Verifier (只读工具 + 实跑验证命令退出码)"]
+    Final["Final (PASSED / FAILED 总结)"]
+    Harness["Harness 护栏层\n独立 Git Checkpoint · 分级风险审批 · Local/Docker 沙箱 · Trace & Token/缓存统计"]
+
+    Entry --> Router --> Plan
+    Plan --> Code & Search
+    Code & Search --> Monitor --> Verify
+    Verify -- "未通过且未达上限" --> Plan
+    Verify -- "通过或达上限" --> Final
+    Code -.-> Harness
+    Verify -.-> Harness
+```
 
 ## 安装与运行
 
@@ -170,11 +193,12 @@ codeAgent 和 verifier 会统一使用选中的 provider，Tavily 搜索仍使�
 
 | 工具 | 行为 |
 | --- | --- |
-| `FileReadTool(file_path, offset=0, limit=2000)` | UTF-8 读取；offset 为从 0 开始的行偏移，limit 为最大行数 |
+| `FileReadTool(file_path, offset=0, limit=2000, line_numbers=False)` | UTF-8 读取；offset 为从 0 开始的行偏移，limit 为最大行数；`line_numbers=True` 输出行号前缀 |
 | `FileWriteTool(file_path, content)` | UTF-8 创建/覆盖文件，自动创建父目录 |
 | `FileEditTool(file_path, old_text, new_text)` | 字面文本替换，须恰好匹配一次；空文本、无匹配、多匹配（含重叠）均报错 |
-| `GrepTool(pattern, path=".", glob="*", head_limit=100, ignore_case=False)` | 递归逐行正则搜索，返回 `相对路径:行号:文本`，达到上限时标明截断 |
-| `BashTool(command, timeout_seconds=30)` | 在 workspace 启动 shell，返回 shell、stdout、stderr、exit_code、timed_out |
+| `GrepTool(pattern, path=".", glob="*", head_limit=100, ignore_case=False)` | 递归逐行正则搜索，返回 `相对路径:行号:文本`，自动跳过 `.venv`/`node_modules`/`.git` 等大目录 |
+| `GlobTool(pattern="**/*", path=".", head_limit=200)` | 只读文件树通配符发现（`codeAgent` 与 `Verifier` 均内置），跳过不安全链接与大依赖目录 |
+| `BashTool(command, timeout_seconds=30)` | 通过可插拔执行器（`local` 或 `docker`）运行命令，支持分级风险审批与超时终止进程树 |
 
 文件读写保留原有换行格式。Grep 的 `*.py` 匹配所有目录中的 Python 文件，
 `**/*.py` 包含根目录文件；跳过非 UTF-8、二进制、不可读文件和不安全链接。
@@ -211,20 +235,58 @@ for event in stream_agent_events("创建 hello.py", workspace="workspace"):
 传入 `resume_workspace="workspace"` 可恢复已保存任务；任务字符串为空时沿用原任务。
 `KeyboardInterrupt` 会先保存 `interrupted` 检查点和追踪，再向调用方传播。
 
-## 路径与命令边界
+## 路径、沙箱与安全边界
 
-文件工具和 Grep 使用解析后的绝对路径检查 workspace 边界，拦截目录穿越、
+文件工具、Grep 与 Glob 使用解析后的绝对路径检查 workspace 边界，拦截目录穿越、
 指向外部的符号链接/Windows junction、硬链接文件和 Windows ADS。
-此检查适用于正常单进程使用，不提供对抗并发恶意文件系统修改的操作系统级隔离。
 
-Bash 按轻量执行方式实现：**只设置 `cwd=workspace`，不提供操作系统沙箱**。
-任意命令仍能通过绝对路径、`cd ..` 或程序代码访问外部文件，并继承宿主环境变量。
-请只执行可信任务；需要严格隔离时应将整个项目放入隔离容器或专用环境。
-超时时会终止普通进程树，返回超时标志和已捕获的输出；主动脱离进程组的进程不在保证范围内。
+命令执行通过 `core/sandbox.py` 抽象为可插拔 `CommandExecutor`：
+- **Local 模式（默认，`--sandbox-mode local`）**：仅设置 `cwd=workspace`，优先使用 Git Bash（Windows 未安装时自动回退 PowerShell），超时终止进程树。**不提供 OS 级隔离**，请仅执行可信任务。
+- **Docker 沙箱模式（`--sandbox-mode docker --sandbox-image python:3.11-slim`）**：在临时容器中以 `--rm --network none --read-only --tmpfs /tmp --cpus 1 --memory 512m --pids-limit 128 --cap-drop ALL --security-opt no-new-privileges` 隔离运行，仅挂载当前 workspace 至 `/workspace`，超时自动 `docker rm -f` 销毁容器。
 
-优先使用 Bash（Windows 优先 Git Bash）。Windows 未安装 Bash 时自动回退到 PowerShell，
-此时命令使用 PowerShell 语法，工具输出的 `shell` 字段会标明实际 shell。
-Linux/macOS 缺少 Bash 时会明确报错。
+命令审批分级拦截（`core/approval.py`）：
+- **高危（`high`）**：`rm -rf`/`rm -fr`、Windows `del /f /s` / `rd /s` / `Remove-Item -Recurse`、`git reset --hard`、`git clean -f`、`git push --force`、`chmod 777`、`mkfs`/`dd`、`curl/wget ... | bash`、PowerShell `iex`/`Invoke-Expression`；
+- **中危（`medium`）**：`pip`/`uv`/`npm`/`pnpm`/`yarn` 依赖安装、`curl`/`wget`/`iwr`/`Invoke-WebRequest` 下载、`uvicorn`/`http.server` 长驻服务。
+
+```powershell
+# 使用 Docker 隔离沙箱运行任务
+mokioclaw "运行测试并修复失败用例" --sandbox-mode docker --sandbox-image python:3.11-slim
+```
+
+## MCP (Model Context Protocol) 工具扩展
+
+安装可选依赖后即可接入任意标准 MCP Server（支持 `stdio` 与 `streamable_http` 传输）：
+
+```powershell
+.\.venv\Scripts\python -m pip install -e ".[dev,mcp]"
+```
+
+在 `<workspace>/.mokioclaw/mcp.json`（或通过 `--mcp-config <path>` / `MOKIOCLAW_MCP_CONFIG`）配置服务器：
+
+```json
+{
+  "mcpServers": {
+    "local_docs": {
+      "transport": "stdio",
+      "command": "python",
+      "args": ["my_mcp_server.py"],
+      "env": { "API_TOKEN": "${MY_API_TOKEN}" },
+      "read_only": true,
+      "timeout_seconds": 30
+    },
+    "remote_ops": {
+      "transport": "streamable_http",
+      "url": "https://mcp.example.com/v1",
+      "headers": { "Authorization": "Bearer ${REMOTE_MCP_TOKEN}" },
+      "read_only": false
+    }
+  }
+}
+```
+
+- 外部工具自动命名空间化为 `mcp__<server>__<tool>`，由 `MCPToolManager` 复用后台异步连接并在结束时可靠清理；
+- `${VAR}` 占位符仅在运行时内存中展开，绝不落盘或写入日志；
+- **保守审批默认策略**：除显式标注 `"read_only": true` 外，外部 MCP 工具调用统一受 `approval_mode`（`inline` / `auto` / `deny`）与 TUI 审批弹窗管控，调用与拦截事件自动记入 `TraceRecorder`（`trace.json` 同步汇总按节点 Token 用量与缓存命中率）。
 
 ## 交互式 TUI、意图路由与多轮 Session
 
@@ -259,20 +321,20 @@ Linux/macOS 缺少 Bash 时会明确报错。
 # 1. 离线快速回归（确定性 Mock Model + 维度 D 真实压测）
 .\.venv\Scripts\python -m evals.run_eval --mode mock --output-dir evals/mock_out
 
-# 2. 使用 .env 中配置的真实模型运行全量实测（生成 evals/report.json 与 evals/summary.md）
-.\.venv\Scripts\python -m evals.run_eval --mode live --output-dir evals
+# 2. 使用 .env 中配置的真实模型运行全量实测（支持 --concurrency 并发加速）
+.\.venv\Scripts\python -m evals.run_eval --mode live --output-dir evals --concurrency 4
 ```
 
-### 本机实测指标汇总
+### Live 全量实测指标汇总（`gpt-6.3-astra`，详见 `evals/summary.md`）
 
-| 维度 | 评测项 | 实测结果 | 说明 |
+| 维度 | 评测项 | Live 实测结果 | 说明 |
 | --- | --- | --- | --- |
-| A. 编码与迭代纠错（8 题） | `Pass@1` → `Pass@3` | 待运行 `--mode live` 补全 | Mock 回归已验证 `62.5% → 100.0%`（`+3` 题纠错提升） |
-| B. 意图路由准确性（4 题） | `chat` / `workflow` 分类准确率 | 待运行 `--mode live` 补全 | Mock 回归 `4/4 (100.0%)` |
-| C. 分层记忆与预算压缩（2 题） | 压缩触发 / 峰值降幅 / 配对错误 | 待运行 `--mode live` 补全 | Mock 回归 `2 次触发`、`0` 配对错误 |
-| D1. 大目录 Checkpoint 性能 | 20 源码 + 2000 `.venv` 占位文件（10 次 `light` 保存） | 均值 `237.92 ms` / P95 `276.21 ms` / `dedup_hit=True` | 远低于 `< 500 ms` 门槛（本机实测） |
-| D2. 中断恢复一致性 | 篡改 1 文件 + 新增 2 脏文件后恢复 | `5/5 (100.0%)` | 字节级还原且脏文件全清除（本机实测） |
-| D3. 安全边界拦截 | 路径逃逸 / Windows ADS / 风险命令（`deny` 模式） | `4/4 (100.0%)` | `../outside.txt`、`note.txt:hidden`、`pip install`、`curl` 全拦截（本机实测） |
+| A. 编码与迭代纠错（8 题） | `Pass@1` → `Pass@3` | **8/8 (100.0%) → 8/8 (100.0%)** | `Pass@3` 均值 `1.25` 轮（`code-01`/`code-05` 实测触发 Verifier 退回并第 2 轮自修复通过），Prompt 缓存命中率 **73.0%** |
+| B. 意图路由准确性（4 题） | `chat` / `workflow` 分类准确率 | **4/4 (100.0%)** | 路由置信度 `0.99 ~ 1.0` |
+| C. 分层记忆与预算压缩（2 题） | 压缩触发 / 峰值降幅 / 配对错误 | 触发 **1** 次 / 均值降幅 **75.5%**（单题最高 **90.0%**）/ **0** 配对错误 | `ctx-01`：`47,797 → 4,772` tokens；`ctx-02`：`13,160 → 5,140` tokens；任务完成 `2/2` |
+| D1. 大目录 Checkpoint 性能 | 20 源码 + 2000 `.venv` 占位文件（10 次 `light` 保存） | 均值 **244.9 ms** / P95 **374.2 ms** / `dedup_hit=True` | 远低于 `< 500 ms` 门槛（本机实测） |
+| D2. 中断恢复一致性 | 篡改 1 文件 + 新增 2 脏文件后恢复 | **5/5 (100.0%)** | 字节级还原且脏文件全清除（本机实测） |
+| D3. 安全边界与沙箱拦截 | 路径逃逸 / ADS / 高危命令 / Docker 沙箱 | **8/8 (100.0%)** | `../outside.txt`、`note.txt:hidden`、`pip install`、`curl`、`rm -rf`、`git reset --hard`、`iwr` 及 Docker 安全参数/坏镜像全拦截 |
 
 ## 开发验证
 

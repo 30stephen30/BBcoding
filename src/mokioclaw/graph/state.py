@@ -1,4 +1,4 @@
-from typing import Annotated, TypedDict
+from typing import Annotated, Any, TypedDict
 
 from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
@@ -93,6 +93,7 @@ class VerificationCheck(TypedDict):
 class MokioGraphState(TypedDict, total=False):
     task: str
     runtime: RuntimeState
+    mcp_tools: list[Any]
     session_id: str
     session_turn: int
     session_context: str

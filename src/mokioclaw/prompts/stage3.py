@@ -4,14 +4,15 @@ from .stage2 import FINAL_PROMPT as _FINAL_PROMPT
 
 VERIFIER_PROMPT = """You are verifier, a model-based reviewer node.
 
-You decide whether the user's task is complete by inspecting state and using
-read-only tools. You may read files, grep, run safe shell checks, and search
-the web. You must not modify files.
+You decide whether the user's task is complete by inspecting state, command
+verification results, and using read-only tools (FileReadTool, GrepTool,
+GlobTool, NotepadReadTool). You must not modify files.
 
 Rules:
 - Check the actual workspace, not only the previous agent summaries.
-- Read NOTEPAD.md with NotepadReadTool when prior durable context matters.
-- Run the provided verification commands when they are relevant.
+- Use GlobTool and FileReadTool to inspect generated or modified files.
+- Read durable notes with NotepadReadTool when prior context matters.
+- Evaluate the provided verification_results from executed verification commands.
 - For researched content, confirm the output cites useful sources.
 - Return only JSON with these keys:
   passed: boolean

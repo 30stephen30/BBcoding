@@ -15,6 +15,7 @@ from mokioclaw.graph.workflow import (
     build_entry_workflow,
     build_workflow,
 )
+from mokioclaw.mcp import MCPToolManager
 
 from .checkpoint import CheckpointManager
 from .session import (
@@ -92,6 +93,9 @@ def stream_agent_events(
     checkpoint_mode="light",
     resume_workspace=None,
     trace_mode="on",
+    sandbox_mode="local",
+    sandbox_image="python:3.11-slim",
+    mcp_config=None,
 ):
     """Stream raw workflow events with approvals, checkpoints and durable tracing.
 
@@ -105,6 +109,7 @@ def stream_agent_events(
     runtime = create_runtime(
         workspace, approval_mode=approval_mode, approval_handler=approval_handler,
         checkpoint_mode=checkpoint_mode, resume_from=resume_workspace, trace_mode=trace_mode,
+        sandbox_mode=sandbox_mode, sandbox_image=sandbox_image, mcp_config=mcp_config,
     )
     manager = CheckpointManager(runtime, task=task)
     trace = TraceRecorder(runtime, task=task)
@@ -128,29 +133,35 @@ def stream_agent_events(
 
     try:
         save_checkpoint(status="started")
-        workflow = build_workflow()
-        for mode, event in workflow.stream(
-            inputs, stream_mode=["updates", "custom"],
-            config={"recursion_limit": 6 * inputs["max_attempts"] + 2},
-        ):
-            if mode == "custom":
-                latest_node = event.get("node", event.get("from", latest_node))
-                message = event.get("message", event.get("data", {}).get("message"))
-                if isinstance(message, BaseMessage):
-                    _merge_graph_update(current_state, {"messages": [message]})
-                trace.record_custom_event(event)
-                if manager.mode == "strict" or _custom_event_needs_checkpoint(event):
+        with MCPToolManager.from_runtime(runtime) as mcp_manager:
+            if mcp_manager.tools:
+                inputs["mcp_tools"] = mcp_manager.tools
+                current_state["mcp_tools"] = mcp_manager.tools
+            workflow = build_workflow()
+            for mode, event in workflow.stream(
+                inputs, stream_mode=["updates", "custom"],
+                config={"recursion_limit": 6 * inputs["max_attempts"] + 2},
+            ):
+                if mode == "custom":
+                    latest_node = event.get("node", event.get("from", latest_node))
+                    message = event.get("message", event.get("data", {}).get("message"))
+                    if isinstance(message, BaseMessage):
+                        _merge_graph_update(current_state, {"messages": [message]})
+                    trace.record_custom_event(event)
+                    if manager.mode == "strict" or _custom_event_needs_checkpoint(event):
+                        save_checkpoint(status="running", event=event)
+                    yield {"type": "custom_event", "event": event}
+                elif mode == "updates":
+                    for node, update in event.items():
+                        if node == "__interrupt__":
+                            raise RuntimeError(
+                                "Workflow interrupted before producing a final answer"
+                            )
+                        latest_node = node
+                        _merge_graph_update(current_state, update)
+                    trace.record_graph_update(event)
                     save_checkpoint(status="running", event=event)
-                yield {"type": "custom_event", "event": event}
-            elif mode == "updates":
-                for node, update in event.items():
-                    if node == "__interrupt__":
-                        raise RuntimeError("Workflow interrupted before producing a final answer")
-                    latest_node = node
-                    _merge_graph_update(current_state, update)
-                trace.record_graph_update(event)
-                save_checkpoint(status="running", event=event)
-                yield {"type": "graph_event", "event": event}
+                    yield {"type": "graph_event", "event": event}
         status = "finished"
     except KeyboardInterrupt:
         current_state["last_error"] = "KeyboardInterrupt"
@@ -187,6 +198,9 @@ def stream_session_events(
     trace_mode="on",
     max_loops=10,
     context_token_limit=DEFAULT_CONTEXT_TOKEN_LIMIT,
+    sandbox_mode="local",
+    sandbox_image="python:3.11-slim",
+    mcp_config=None,
 ):
     """Stream one multi-turn session turn: user turn -> intent router -> chat or workflow.
 
@@ -216,6 +230,9 @@ def stream_session_events(
         checkpoint_mode=checkpoint_mode,
         resume_from=resume_workspace,
         trace_mode=trace_mode,
+        sandbox_mode=sandbox_mode,
+        sandbox_image=sandbox_image,
+        mcp_config=mcp_config,
     )
     # A resumed run operates in the saved workspace, so the session lives there too.
     workspace = runtime.workspace
@@ -293,10 +310,13 @@ def stream_session_events(
                 session, turn=turn, route="chat", content=answer, summary=answer
             )
         else:
-            for envelope in stream_graph(
-                build_complex_workflow(), recursion_limit=6 * max_attempts + 2
-            ):
-                yield envelope
+            with MCPToolManager.from_runtime(runtime) as mcp_manager:
+                if mcp_manager.tools:
+                    current_state["mcp_tools"] = mcp_manager.tools
+                for envelope in stream_graph(
+                    build_complex_workflow(), recursion_limit=6 * max_attempts + 2
+                ):
+                    yield envelope
             answer = current_state.get("final_answer", "")
             summary = current_state.get("last_actor_summary", "") or answer
             append_assistant_turn(
@@ -398,128 +418,136 @@ def run_agent(
             if checkpoint_event is not None:
                 recorder.record_custom_event(checkpoint_event)
                 yield checkpoint_event
-        workflow = build_workflow()
-        # Each attempt visits planner/verifier, two monitors and up to two compressors.
-        for mode, chunk in workflow.stream(
-            inputs,
-            stream_mode=["updates", "custom"],
-            config={"recursion_limit": 6 * max_attempts + 2},
-        ):
-            if mode == "updates":
-                for node, update in chunk.items():
-                    if node == "__interrupt__":
-                        raise RuntimeError("Workflow interrupted before producing a final answer")
-                    last_node = node
-                    if node == "verifier":
-                        attempts = update["attempts"]
-                        passed = update["passed"]
-                    data = _serialize(update)
-                    if node == "final":
-                        finished = bool(data.get("final_answer"))
-                        data.update(
-                            passed=passed, attempts=attempts, tool_calls_processed=tool_count
+        with MCPToolManager.from_runtime(state) as mcp_manager:
+            if mcp_manager.tools:
+                inputs["mcp_tools"] = mcp_manager.tools
+                saved_state["mcp_tools"] = mcp_manager.tools
+            workflow = build_workflow()
+            # Each attempt visits planner/verifier, two monitors and up to two compressors.
+            for mode, chunk in workflow.stream(
+                inputs,
+                stream_mode=["updates", "custom"],
+                config={"recursion_limit": 6 * max_attempts + 2},
+            ):
+                if mode == "updates":
+                    for node, update in chunk.items():
+                        if node == "__interrupt__":
+                            raise RuntimeError(
+                                "Workflow interrupted before producing a final answer"
+                            )
+                        last_node = node
+                        if node == "verifier":
+                            attempts = update["attempts"]
+                            passed = update["passed"]
+                        data = _serialize(update)
+                        if node == "final":
+                            finished = bool(data.get("final_answer"))
+                            data.update(
+                                passed=passed, attempts=attempts, tool_calls_processed=tool_count
+                            )
+                        after_verification = node in {"context_monitor", "context_compressor"} and (
+                            update.get("context_next_node") in {"planner", "final"}
                         )
-                    after_verification = node in {"context_monitor", "context_compressor"} and (
-                        update.get("context_next_node") in {"planner", "final"}
+                        event = {
+                            "type": "node_update",
+                            "node": node,
+                            "attempt": (
+                                attempts
+                                if node in {"verifier", "final"} or after_verification
+                                else attempts + 1
+                            ),
+                            "step": None,
+                            "data": data,
+                        }
+                        _merge_graph_update(saved_state, update)
+                        recorder.record_graph_update(event)
+                        checkpoint_event = checkpoints.save(
+                            saved_state, status="completed" if finished else "running",
+                            latest_node=node, event=event,
+                        )
+                        if checkpoint_event is not None:
+                            recorder.record_custom_event(checkpoint_event)
+                            yield checkpoint_event
+                        yield event
+                elif mode == "custom":
+                    node = chunk.get("node", chunk.get("from", "planner"))
+                    last_node = node
+                    event_type = chunk.get("event", chunk.get("type"))
+                    data = _serialize(
+                        {
+                            key: value
+                            for key, value in chunk.items()
+                            if key not in {"node", "event", "type", "step"}
+                        }
                     )
+                    if event_type == "tool_call":
+                        event_type = "tool_start"
+                        data = {
+                            "tool_call": {
+                                "name": chunk["tool"],
+                                "id": chunk["tool_call_id"],
+                                "args": _serialize(chunk["args"]),
+                                "type": "tool_call",
+                            },
+                            "action_index": chunk.get("action_index", 1),
+                            "action_count": chunk.get("action_count", 1),
+                        }
+                    if event_type == "tool_start":
+                        call = data["tool_call"]
+                        tools_by_call[node, call["id"]] = call["name"]
+                    elif event_type in {"tool_result", "search_results"}:
+                        if "message" in chunk:
+                            message = chunk["message"]
+                            name = tools_by_call.pop(
+                                (node, message.tool_call_id), message.name or "Unknown"
+                            )
+                            output = _tool_output(message.content)
+                            data = {
+                                "tool": name,
+                                "tool_call_id": message.tool_call_id,
+                                "tool_status": message.status,
+                                "result": _serialize(output),
+                            }
+                        else:
+                            name = tools_by_call.pop((node, chunk["tool_call_id"]), chunk["tool"])
+                            output = chunk["result"]
+                            data["tool"] = name
+                            if "tool_status" not in data:
+                                data["tool_status"] = (
+                                    "success"
+                                    if isinstance(output, dict) and output.get("ok")
+                                    else "error"
+                                )
+                        tool_count += 1
+                        if name == "BashTool" and isinstance(output, dict):
+                            data["command_status"] = (
+                                "timed_out"
+                                if output.get("timed_out")
+                                else "success"
+                                if output.get("exit_code") == 0
+                                else "failed"
+                            )
                     event = {
-                        "type": "node_update",
+                        "type": event_type,
                         "node": node,
-                        "attempt": (
-                            attempts
-                            if node in {"verifier", "final"} or after_verification
-                            else attempts + 1
-                        ),
-                        "step": None,
+                        "attempt": attempts + 1,
+                        "step": chunk.get("step"),
                         "data": data,
                     }
-                    _merge_graph_update(saved_state, update)
-                    recorder.record_graph_update(event)
-                    checkpoint_event = checkpoints.save(
-                        saved_state, status="completed" if finished else "running",
-                        latest_node=node, event=event,
-                    )
-                    if checkpoint_event is not None:
-                        recorder.record_custom_event(checkpoint_event)
-                        yield checkpoint_event
-                    yield event
-            elif mode == "custom":
-                node = chunk.get("node", chunk.get("from", "planner"))
-                last_node = node
-                event_type = chunk.get("event", chunk.get("type"))
-                data = _serialize(
-                    {
-                        key: value
-                        for key, value in chunk.items()
-                        if key not in {"node", "event", "type", "step"}
-                    }
-                )
-                if event_type == "tool_call":
-                    event_type = "tool_start"
-                    data = {
-                        "tool_call": {
-                            "name": chunk["tool"],
-                            "id": chunk["tool_call_id"],
-                            "args": _serialize(chunk["args"]),
-                            "type": "tool_call",
-                        },
-                        "action_index": chunk.get("action_index", 1),
-                        "action_count": chunk.get("action_count", 1),
-                    }
-                if event_type == "tool_start":
-                    call = data["tool_call"]
-                    tools_by_call[node, call["id"]] = call["name"]
-                elif event_type in {"tool_result", "search_results"}:
-                    if "message" in chunk:
-                        message = chunk["message"]
-                        name = tools_by_call.pop(
-                            (node, message.tool_call_id), message.name or "Unknown"
-                        )
-                        output = _tool_output(message.content)
-                        data = {
-                            "tool": name,
-                            "tool_call_id": message.tool_call_id,
-                            "tool_status": message.status,
-                            "result": _serialize(output),
-                        }
-                    else:
-                        name = tools_by_call.pop((node, chunk["tool_call_id"]), chunk["tool"])
-                        output = chunk["result"]
-                        data["tool"] = name
-                        if "tool_status" not in data:
-                            data["tool_status"] = (
-                                "success"
-                                if isinstance(output, dict) and output.get("ok")
-                                else "error"
+                    recorder.record_custom_event(event)
+                    if checkpoints.mode == "strict":
+                        message = chunk.get("message")
+                        if isinstance(message, BaseMessage):
+                            saved_state["messages"] = add_messages(
+                                saved_state.get("messages", []), [message]
                             )
-                    tool_count += 1
-                    if name == "BashTool" and isinstance(output, dict):
-                        data["command_status"] = (
-                            "timed_out"
-                            if output.get("timed_out")
-                            else "success"
-                            if output.get("exit_code") == 0
-                            else "failed"
+                        checkpoint_event = checkpoints.save(
+                            saved_state, latest_node=node, event=event
                         )
-                event = {
-                    "type": event_type,
-                    "node": node,
-                    "attempt": attempts + 1,
-                    "step": chunk.get("step"),
-                    "data": data,
-                }
-                recorder.record_custom_event(event)
-                if checkpoints.mode == "strict":
-                    message = chunk.get("message")
-                    if isinstance(message, BaseMessage):
-                        saved_state["messages"] = add_messages(
-                            saved_state.get("messages", []), [message]
-                        )
-                    checkpoint_event = checkpoints.save(saved_state, latest_node=node, event=event)
-                    if checkpoint_event is not None:
-                        recorder.record_custom_event(checkpoint_event)
-                        yield checkpoint_event
-                yield event
+                        if checkpoint_event is not None:
+                            recorder.record_custom_event(checkpoint_event)
+                            yield checkpoint_event
+                    yield event
         if not finished:
             raise RuntimeError("Workflow ended without a final answer")
         trace_status = "completed" if passed else "failed"

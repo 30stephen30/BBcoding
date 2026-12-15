@@ -152,7 +152,7 @@ def test_zhipu_real_sdk_supervisor_tool_cycle_without_network(state, monkeypatch
             }
         else:
             assert step == 5
-            assert names == {"FileReadTool", "GrepTool"}
+            assert names == {"FileReadTool", "GrepTool", "GlobTool", "NotepadReadTool"}
             message = {
                 "role": "assistant",
                 "content": json.dumps(

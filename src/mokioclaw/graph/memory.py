@@ -13,6 +13,7 @@ from mokioclaw.core.state import RuntimeState
 from .state import AgentHandoff, LayeredMemory, RulesLayer
 
 NOTEPAD_PATH = "NOTEPAD.md"
+INTERNAL_NOTEPAD_PATH = ".mokioclaw/notepad.md"
 HISTORY_SUMMARY_PATH = "HISTORY_SUMMARY.md"
 
 RULES_LAYER: RulesLayer = {
@@ -46,8 +47,13 @@ def _read_memory_document(runtime: RuntimeState, file_path: str) -> MemoryDocume
 
 
 def read_notepad(runtime: RuntimeState) -> MemoryDocument:
-    """Read durable notes from NOTEPAD.md without creating or modifying files."""
-    return _read_memory_document(runtime, NOTEPAD_PATH)
+    """Read durable notes from NOTEPAD.md and .mokioclaw/notepad.md without mutating files."""
+    legacy = _read_memory_document(runtime, NOTEPAD_PATH)
+    internal = _read_memory_document(runtime, INTERNAL_NOTEPAD_PATH)
+    if legacy["exists"] and internal["exists"]:
+        parts = [doc["content"].strip() for doc in (legacy, internal) if doc["content"].strip()]
+        return {"exists": True, "content": "\n\n".join(parts)}
+    return internal if internal["exists"] else legacy
 
 
 def read_history_summary(runtime: RuntimeState) -> MemoryDocument:

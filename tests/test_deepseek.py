@@ -133,6 +133,7 @@ def test_real_adapter_http_tool_cycle_without_network(state, monkeypatch, thinki
                 "FileWriteTool",
                 "FileEditTool",
                 "GrepTool",
+                "GlobTool",
                 "BashTool",
                 "TodoUpdateTool",
                 "NotepadAppendTool",
@@ -179,7 +180,7 @@ def test_real_adapter_http_tool_cycle_without_network(state, monkeypatch, thinki
             finish_reason = "stop"
         else:
             assert len(requests) == 5
-            assert tool_names == {"FileReadTool", "GrepTool"}
+            assert tool_names == {"FileReadTool", "GrepTool", "GlobTool", "NotepadReadTool"}
             message = {
                 "role": "assistant",
                 "content": json.dumps(

@@ -6,6 +6,7 @@ import typer
 
 from mokioclaw.core.agent import run_agent
 from mokioclaw.core.approval import ApprovalDecision, ApprovalRequest
+from mokioclaw.core.sandbox import DEFAULT_SANDBOX_IMAGE
 from mokioclaw.core.state import RuntimeState
 from mokioclaw.graph.context import DEFAULT_CONTEXT_TOKEN_LIMIT
 
@@ -118,6 +119,18 @@ def main(
     trace_id: Annotated[
         str | None, typer.Option("--trace-id", help="Optional unique ID for this execution trace.")
     ] = None,
+    sandbox_mode: Annotated[
+        Literal["local", "docker"],
+        typer.Option("--sandbox-mode", help="Command execution backend: local or docker."),
+    ] = "local",
+    sandbox_image: Annotated[
+        str,
+        typer.Option("--sandbox-image", help="Docker image used when --sandbox-mode docker."),
+    ] = DEFAULT_SANDBOX_IMAGE,
+    mcp_config: Annotated[
+        Path | None,
+        typer.Option("--mcp-config", help="Path to MCP servers JSON config file."),
+    ] = None,
 ) -> None:
     if not task.strip() and resume is None:
         raise typer.BadParameter("Task must not be empty.", param_hint="task")
@@ -137,6 +150,9 @@ def main(
             approval_mode=approval_mode,
             approval_handler=_request_approval if approval_mode == "inline" else None,
             resume_from=resume.expanduser().resolve() if resume is not None else None,
+            sandbox_mode=sandbox_mode,
+            sandbox_image=sandbox_image,
+            mcp_config=mcp_config,
         )
         resume_options = {"resume": True} if resume is not None else {}
         result = run_task(
